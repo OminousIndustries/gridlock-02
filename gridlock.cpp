@@ -79039,9 +79039,10 @@ void mapsDraw() {
   const num top = G.going ? 150 : 112, low = G.have ? 658 : 800;
   const num by = (G.have ? 640 : 780) - 214;
   // A near miss beside Zoom should not replace a route with a dropped marker.
-  const bool onMap = gestureInside(0, top, 720, low - top) &&
-                     !within(P.sx, P.sy, 640, by, 80, 210) && !within(P.x, P.y, 640, by, 80, 210);
-  if (held(0, top, 720, low - top) && P.drag) {
+  const bool fromControls = within(P.sx, P.sy, 640, by, 80, 210);
+  const bool onMap = !fromControls && gestureInside(0, top, 720, low - top) && !within(P.x, P.y, 640, by, 80, 210);
+  // A pan belongs to the surface where it began, even if it leaves that surface.
+  if (!fromControls && held(0, top, 720, low - top) && P.drag) {
     G.follow = false;
     const num c = cos(-G.a), s = sin(-G.a), dx = P.dx / G.k, dy = P.dy / G.k;
     G.x -= dx * c - dy * s;
@@ -79957,6 +79958,7 @@ void calcDraw() {
   // Let the parser see the whole expression, including incomplete names and unknown characters.
   for (int i = 0; i < len(typed); i++) {
     const Str c = sub(typed, i, 1);
+    if (C.fresh && c == " ") continue;  // a space before an operator keeps the last result
     calcKey(c == "x" || c == "X" ? Str("*") : c == "E" ? c : lower(c));
   }
   typed = "";
