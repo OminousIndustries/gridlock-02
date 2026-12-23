@@ -78665,9 +78665,9 @@ struct Turn {
   Str road;
 };
 struct Atlas_ {
-  bool loaded = false, follow = true, going = false, search = false, headUp = false, have = false, pressed_ = false;
+  bool loaded = false, follow = true, going = false, search = false, headUp = false, have = false, panFromMap = false;
   num x = 0, z = 0, k = .9, a = 0, ask = 0, tox = 0, toz = 0, total = 0, done = 0, dt = 0, pinT = 0;
-  int cat = -1, leg = 0;
+  int cat = -1, leg = 0, pressLayout = 0;
   Str toName, query;
   Fix me;
 };
@@ -79020,8 +79020,20 @@ void mapsWidget(num x, num y, num w, num h) {
     S.act = A_MAPS;
   }
 }
+num mapZoomY() { return (G.have ? 640 : 780) - 214; }
+int mapLayout() { return G.search ? 3 : G.going ? 2 : G.have ? 1 : 0; }
+bool mapSurface(num x, num y) {
+  const num top = G.going ? 150 : 112, low = G.have ? 658 : 800;
+  // A near miss beside Zoom should not replace a route with a dropped marker.
+  return within(x, y, 0, top, 720, low - top) && !within(x, y, 640, mapZoomY(), 80, 210);
+}
 void mapsDraw() {
   mapsLoad();
+  // Arrival and Escape can move the toolbar while a finger is still down.
+  if (P.hit) {
+    G.pressLayout = mapLayout();
+    G.panFromMap = uiOn && !G.search && mapSurface(P.sx, P.sy);
+  }
   mapsTrack(dtNow);
   const bool was = uiOn, modal = G.search;
   if (hasKey(KEY_BACK)) {
@@ -79034,15 +79046,11 @@ void mapsDraw() {
     } else
       pressed.push_back(KEY_BACK);
   }
-  uiOn = was && !modal;
-  // hands on the map
-  const num top = G.going ? 150 : 112, low = G.have ? 658 : 800;
-  const num by = (G.have ? 640 : 780) - 214;
-  // A near miss beside Zoom should not replace a route with a dropped marker.
-  const bool fromControls = within(P.sx, P.sy, 640, by, 80, 210);
-  const bool onMap = !fromControls && gestureInside(0, top, 720, low - top) && !within(P.x, P.y, 640, by, 80, 210);
-  // A pan belongs to the surface where it began, even if it leaves that surface.
-  if (!fromControls && held(0, top, 720, low - top) && P.drag) {
+  // A release may not tap a newly exposed control. A pan keeps its starting surface.
+  uiOn = was && !modal && (!P.up || G.pressLayout == mapLayout());
+  const num by = mapZoomY();
+  const bool onMap = G.panFromMap && mapSurface(P.x, P.y);
+  if (uiOn && G.panFromMap && P.down && P.drag) {
     G.follow = false;
     const num c = cos(-G.a), s = sin(-G.a), dx = P.dx / G.k, dy = P.dy / G.k;
     G.x -= dx * c - dy * s;
@@ -82319,7 +82327,7 @@ struct Shell : Host {
       repeatIn = .38f;
       return;
     }
-    int k = c == 27 ? KEY_BACK : c == 8 ? KEY_BKSP : c == 9 ? KEY_TAB : c == 13 ? KEY_ENTER :
+    int k = c == 27 ? KEY_BACK : c == 8 ? KEY_BKSP : c == 9 ? KEY_TAB : (c == '\r' || c == '\n') ? KEY_ENTER :
             c == 256 || (game && c == 'a') ? KEY_LEFT : c == 258 || (game && c == 'd') ? KEY_RIGHT :
             c == 257 || (game && c == 'w') ? KEY_UP : c == 259 || (game && c == 's') ? KEY_DOWN :
             c == 32 ? KEY_A : c == 260 && !text ? KEY_B : 0;
@@ -82929,7 +82937,7 @@ static int phoneKey(int src) {
       "\rlj'k;\\,/nm.\t \x60\b";  // 36..51
   if (src >= 0 && src < (int)sizeof keys - 1) return keys[src];
   if (src == 53) return 27;
-  if (src == 76) return 13;  // keypad Enter
+  if (src == 76) return '\n';  // keep keypad Enter distinct from Return until the phone tracks both releases
   static const int arrows[] = {256, 258, 259, 257};  // left, right, down, up
   if (src >= 123 && src <= 126) return arrows[src - 123];
   return mapKey(src) == K_MANUAL ? 260 : 0;
@@ -82947,7 +82955,7 @@ struct Held {
       const int c = phoneKey(src);
       if (!taking || !c) return;
       for (int i = 0; i < SRC_LEFT; ++i)
-        if (i != src && typing[i] && phoneKey(i) == c) return;  // either Shift or Enter still held
+        if (i != src && typing[i] && phoneKey(i) == c) return;  // the other Shift key is still held
       IFone::key(c, d);
       return;
     }
