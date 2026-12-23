@@ -58,9 +58,11 @@ Open **Options → Graphics** to choose how the city is rendered. The menus and 
 
 | Mode | What changes |
 | --- | --- |
-| Adaptive | Adjusts scene resolution as GPU load changes, targeting 60 frames per second. Starts at up to 2560 × 1440 on hardware. |
+| Adaptive | Adjusts scene resolution as GPU load changes, targeting 60 frames per second. On a GPU, starts with at most as many pixels as 2560 × 1440. |
 | Native | Uses the full window resolution and all effects. Try this for screenshots. |
-| Performance | Starts at up to 1280 × 720, simplifies distant detail and reduces reflections. |
+| Performance | Simplifies distant detail and reduces reflections. On a GPU, starts with at most as many pixels as 1280 × 720. |
+
+Adaptive and Performance preserve the window’s aspect ratio. On a 3440 × 1440 ultrawide display, Adaptive starts at about 2967 × 1242 and Performance at 1483 × 621. With software rendering, both modes use a smaller pixel budget.
 
 On Windows and HDR-enabled Linux builds, **HDR output** shows which format Auto selected. If the driver, compositor or monitor cannot use HDR, the game keeps running in SDR. You can also switch HDR off. To calibrate highlights, set `GRIDLOCK_HDR_PEAK` in nits before launch. The default is the display's reported peak when available, otherwise 1000. `GRIDLOCK_PAPER_WHITE` sets the brightness of white lettering and other diffuse whites, initially 203 nits.
 

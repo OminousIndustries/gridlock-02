@@ -30666,6 +30666,7 @@ static void shatter(const Wreckage &w, const Mesh &m, vec3 from, std::vector<Sla
 struct Doom {
   Breach b;
   vec3 from;
+  int by = -1;  // the blow that brought it down
   std::vector<Breach> holes;
 };
 // Everything that has happened to a tile. k: fresh from the builder, with nobody's triangles moved yet.
@@ -30974,9 +30975,10 @@ struct World {
     if (hit) nOut = norm(nOut);
     return hit;
   }
-  float ray(vec3 o, vec3 d, float maxT, bool all = false,
-            int *who = nullptr) const {  // distance to the first solid along a ray; thin things only when all is set. The land is not included
+  // Thin solids count when all is set. Rockets pass through chain link, but need the first crossing for sparks.
+  float ray(vec3 o, vec3 d, float maxT, bool all = false, int *who = nullptr, float *wireT = nullptr) const {
     float best = maxT;
+    if (wireT) *wireT = maxT;
     stamp++;
     float hx = fabsf(d.x) > 1e-6f ? GC / fabsf(d.x) : 1e9f, hz = fabsf(d.z) > 1e-6f ? GC / fabsf(d.z) : 1e9f;
     int a = cx(o.x), b = cz(o.z);
@@ -30990,6 +30992,10 @@ struct World {
           if ((s.thin && !all) || s.yb < s.y0) continue;
           float h = s.hit(o, d, best);
           if (h < best) {
+            if (wireT && s.thin && s.surf == SF_METAL && s.prop < 0 && std::min(s.hx, s.hz) < .06f && std::max(s.hx, s.hz) > 1) {
+              *wireT = std::min(*wireT, h);
+              continue;  // keep testing this cell, including posts touching the fence
+            }
             best = h;
             if (who) *who = i;
           }
@@ -31541,7 +31547,7 @@ struct World {
     return had < HOUSE_MAX && site(b, *s, p, n, front, sd);
   }
   // Opens the wall, floor or roof that solid i shows at p, looking along n. Returns false when nothing gives way there.
-  bool breach(vec3 p, vec3 n, int i, float r, int kind, vec3 col, uint8_t mat, uint32_t seed) {
+  bool breach(vec3 p, vec3 n, int i, float r, int kind, vec3 col, uint8_t mat, uint32_t seed, Breach *made = nullptr) {
     Breach b;
     b.kind = kind;
     b.r = r;
@@ -31552,6 +31558,17 @@ struct World {
     if (!measure(b, p, n, i)) return false;
     Tile &t = *tile[b.tile];
     const int src = b.src;
+    // Make room before adding the hit. Mending the wall we just struck would close the new opening too.
+    while ((int)hurt.size() >= HURT_MAX) {
+      auto old = std::find_if(hurt.begin(), hurt.end(), [&](const Breach &o) {
+        if (o.tile == b.tile && (o.src == src || sameHouse(t, o.src, src))) return false;
+        // A scheduled collapse replaces its holes with one ruin. Keep that space reserved.
+        const Tile &u = *tile[o.tile];
+        return u.doom.empty() || !sameHouse(u, o.src, u.doom.front().b.src);
+      });
+      if (old == hurt.end()) return false;
+      mend(old->tile, old->src);
+    }
     {
       std::lock_guard<std::mutex> l(hurtMx);
       hurt.push_back(b);
@@ -31559,7 +31576,7 @@ struct World {
     refit(t, src);
     stale(t);
     version++;
-    while ((int)hurt.size() > HURT_MAX) mend(hurt[0].tile, hurt[0].src);
+    if (made) *made = b;
     return true;
   }
   // How near a house is to coming down, 0..1: what has been blown out of it against what holds it up. The lowest storeys carry the rest.
@@ -31575,7 +31592,7 @@ struct World {
     return s / clampf(.65f + A / 130 + q->y1 / 26, 1.9f, 6.f);  // a narrow row house takes three or four rockets down low, a loft building six or seven
   }
   // Brings the house down at the moment `when`, or as soon after it as the workers have broken it up. from: where the last blow landed.
-  bool fell(int id, int src, vec3 from, float when, uint32_t seed) {
+  bool fell(int id, int src, vec3 from, float when, uint32_t seed, int by = -1) {
     Tile &t = *tile[id];
     const Kit::Part *q = partOf(t, src);
     if (!q || t.state != Tile::LIVE || !t.doom.empty()) return false;
@@ -31600,6 +31617,7 @@ struct World {
     for (vec2 v : q->p) d.b.c += vec3{v.x, 0, v.y} * (1.f / q->p.size());
     d.b.n = {1, 0, 0};
     d.from = from;
+    d.by = by;
     {
       std::lock_guard<std::mutex> l(hurtMx);
       t.doom.push_back(d);
@@ -31608,13 +31626,18 @@ struct World {
     t.due = when;
     return true;
   }
+  // Gameplay consumes each collapse once, even if several tiles finish on the same tick
+  // or their slabs have already left the shorter replay history.
+  struct Collapse {
+    float t0, r, h;
+    vec3 c, col;
+    Poly p;
+    int by;
+  };
+  std::vector<Collapse> pendingCollapses;
   struct Fall {
     float t0;
-    vec3 c;
-    float r, h;
     std::vector<Slab> s;
-    Poly p;
-    vec3 col;
   };
   std::vector<Fall> falls;  // the houses that came down lately, in pieces. Kept for the replay
   void down(Tile &t) {      // the moment has come, and the pictures are ready
@@ -31628,13 +31651,10 @@ struct World {
       t.doom.clear();
     }
     refit(t, d.b.src);
+    const float radius = q ? sqrtf(fabsf(polyArea(q->p)) / PI) : 6;
+    pendingCollapses.push_back({gTime, radius, q ? q->y1 : 12.f, d.b.c, d.b.col, q ? q->p : Poly{}, d.by});
     Fall f;
     f.t0 = gTime;
-    f.c = d.b.c;
-    f.h = q ? q->y1 : 12;
-    f.r = q ? sqrtf(fabsf(polyArea(q->p)) / PI) : 6;
-    if (q) f.p = q->p;
-    f.col = d.b.col;
     f.s = std::move(t.slabs);
     t.slabs.clear();
     for (Slab &s : f.s) {
@@ -31659,6 +31679,7 @@ struct World {
     version++;
   }
   void restore(std::vector<Breach> all) {  // a saved game, or a new one: everything that was broken before is whole, and what the save knows of is broken
+    pendingCollapses.clear();
     while (!falls.empty()) freeFall(0);
     for (auto &p : tile) {
       Tile &t = *p;
@@ -37725,11 +37746,19 @@ struct Vehicle {  // PARKED and RAIL cars turn into SIM ones when something hits
                    // undamaged; door: driver's door, 0 shut .. 1 wide open, below 0 the same on the passenger side; idle: seconds at rest
   float wv[4] = {}, toe[4] = {}, hitV = 0, crushT = 0, shiftT = 0, flipT = 0, fireT = 0, wetT = 0, sndT[3] = {}, exh = 0;
   vec3 mark[4];
-  int marking = 0, blame = DR_NONE;
+  int marking = 0, blame = DR_NONE, fatalBy = DR_NONE;
   uint8_t pin[LN] = {};  // wv: wheel spin, rad/s; toe: bent axles; hitV: closing speed of the last hit and hitT the seconds since; fireT: seconds in flames;
                          // pin: nodes something is pressing on this tick; blame: the kind of driver who last hurt it
   float boil = 0,
         stuck = 0;  // boil: seconds of steam left in a burst radiator, below 0 once it is empty; stuck: seconds a horn goes on by itself after a crash
+  // Replays need the last impact. The delayed explosion belongs to the hit that started the fire.
+  void damage(float amount, int by) {
+    if (amount <= 0) return;
+    blame = by;
+    if (health <= 0) return;
+    health = std::max(0.f, health - amount);
+    if (health == 0) fatalBy = by;
+  }
   const VehSpec &s() const { return VEH[kind]; }
   vec3 dir(vec3 a) const { return qrot(q, a); }
   vec3 at(vec3 a) const { return p + qrot(q, a); }
@@ -52456,7 +52485,7 @@ static void driveCar(Shell &b, float dt) {
     float full = 0;
     const vec3 l = b.turnIn(slamP);
     dent(c, -1, l + vec3{0, .1f, 0}, {0, 1, 0}, clampf((slam - 6) * .022f, 0, .20f), full);
-    c.health = std::max(0.f, c.health - (slam - 6) * (slam - 6) * .0022f);
+    c.damage((slam - 6) * (slam - 6) * .0022f, c.driver);
     fx.sparks(b.O + slamP, c.v * .5f, 10);
     fx.dust(b.O + slamP, c.v * .2f, .3f);
     noiseAt(SX_CRASH, b.G, clampf(slam * .035f, .2f, .55f), .8f);
@@ -52616,10 +52645,7 @@ static void aftermath(Vehicle &c) {
 static void suffer(Shell &s, int by) {
   Vehicle &c = *s.c;
   float hard = c.kind == VK_BUS || c.kind == VK_TRUCK ? .55f : 1;
-  if (s.work > .02f && !c.wrecked) {
-    c.health = std::max(0.f, c.health - s.work / 760 * hard);
-    c.blame = by;
-  }
+  if (s.work > .02f && !c.wrecked) c.damage(s.work / 760 * hard, by);
   if (s.bang > 1.6f) {
     if (s.bang > 2.4f && c.hitT > .3f) {
       gEvents.push(EV_CRASH, s.at, s.bang, c.id, by);
@@ -52736,7 +52762,7 @@ static void upkeep(Vehicle &c, float dt) {
     c.lights |= VL_FIRE;
     burnUp(lerp(45, 65, c.burn), lerp(.42f, .95f, c.burn));
     puff(lerp(8, 20, c.burn), 1.3f, .95f, 2.2f, 2.8f);
-    if (c.fireT > 7.2f) cars.explode(c.id, c.blame);
+    if (c.fireT > 7.2f) cars.explode(c.id, c.fatalBy);
     return;
   }
   if (c.engine) {
@@ -52748,7 +52774,7 @@ inline void Garage::hurt(int i, vec3 p, vec3 dir, float amount, int by) {  // a 
   if (i < 0 || !v[i].on || v[i].wrecked) return;
   Vehicle &c = v[i];
   float full = 0;
-  c.health = std::max(0.f, c.health - amount);
+  c.damage(amount, by);
   if (c.s().cls == VC_CAR) {
     vec3 l = c.local(p), m = qrot(qconj(c.q), dir);
     dent(c, -1, l, m, clampf(amount * .5f, .01f, .2f), full);
@@ -52759,7 +52785,6 @@ inline void Garage::hurt(int i, vec3 p, vec3 dir, float amount, int by) {  // a 
   }
   fx.sparks(p, dir * -3.f, 5);
   if (c.mode == VM_RAIL) c.mode = VM_SIM;
-  c.blame = by;
 }
 inline void Garage::explode(int i, int by) {
   Vehicle &c = v[i];
@@ -52833,8 +52858,7 @@ inline void Garage::blast(vec3 at, float reach, float power, int by, int i) {
         shed(o, 12 * k, n * 3.f);
       }
       if (!o.wrecked) {
-        o.blame = by;
-        o.health = std::max(0.f, o.health - .75f * k);
+        o.damage(.75f * k, by);
         if (o.health <= 0) o.fireT = std::max(o.fireT, q.r(4.6f, 6.6f));
       }
     }
@@ -57548,6 +57572,11 @@ struct Life {
     AC_MAP,
     AC_REST
   };
+  struct Call {
+    vec3 p;
+    float t;
+    int by;
+  };
   struct Npc {
     bool on = false;
     int id = 0;
@@ -57561,6 +57590,7 @@ struct Life {
     bool lead = true, jog = false, fan = false, tourist = false, vendor = false, jay = false, puppet = false, mood = false;
     const Lines *lines = nullptr;  // lk: his clothes in gWardrobe. lead: of a pair, the one who picks the way. pal: who sits next to him. by: who floored him.
                                    // mood: gets up angry. lines: what he will say when it sinks in. pose: for a puppet
+    Call report{};  // Dodging traffic can change "from" during the call. Keep the original incident together.
     float cheerPose = 0, clapPose = 0;
     float lat = 0, t = 0, think = 0, stopT = 20, stun = 0, cool = 0, hp = 1, cheer = 0, clap = 0, phone = 0, talk = 0, gaze = 0, hype = 0, hypeT = 0,
           guts = .5f, stuck = 0, limp = 0, a = 0, b = 0, face = 0, bite = 0, eyeT = 0, dread = 0, downT = 0, fuss = 0, slow = 1, petYaw = 0, petPh = 0,
@@ -57609,10 +57639,6 @@ struct Life {
   bool wasBailed = false;
   const char *heard[32] = {};
   int heardAt = 0;
-  struct Call {
-    vec3 p;
-    float t;
-  };
   std::vector<Call> calls;  // people who got through to the police: where the trouble was, and when (gTime). The police module empties it
 
   template <class T>
@@ -58618,7 +58644,7 @@ struct Life {
     return c;
   }
   // Somebody saw it, and somebody has a telephone.
-  void report(vec3 at, float R, float share) {
+  void report(vec3 at, float R, float share, int by = DR_PLAYER) {
     if (calling > 0) return;
     for (int k = 0, i0 = r.i(NPC_N); k < NPC_N; k++) {
       int i = (i0 + k) % NPC_N;
@@ -58630,6 +58656,7 @@ struct Life {
       leave(n);
       n.mode = M_ACT;
       n.act = AC_COPS;
+      n.report = {at, gTime, by};
       n.t = r.r(6, 9);
       n.face = toYaw(at - n.p);
       n.eye = at;
@@ -58658,15 +58685,15 @@ struct Life {
               float l = len(d);
               if (l < 9) {
                 float k = 1 - l / 9;
-                hit(i, npc[i].p + vec3{0, .8f, 0}, norm(d) * (3 + 11 * k) + vec3{0, 2 + 4 * k, 0}, k * 1.2f);
+                hit(i, npc[i].p + vec3{0, .8f, 0}, norm(d) * (3 + 11 * k) + vec3{0, 2 + 4 * k, 0}, k * 1.2f, e.by);
               }
             }
           alarm(e.p, 62, L_BOOM, 14);
-          report(e.p, 90, .5f);
+          report(e.p, 90, .5f, e.by);
           break;
         case EV_COLLAPSE:
           alarm(e.p, 85, L_BOOM, 16);
-          report(e.p, 120, .9f);
+          report(e.p, 120, .9f, e.by);
           break;
         case EV_WRECKED:
           gather(e.p, 30, .3f, L_LOOK);
@@ -58842,7 +58869,7 @@ struct Life {
     return b;
   }
   // A blow at a point, dv is the change of speed it gives, dmg how much of him it takes (1 is all). Light ones stagger, harder ones floor him.
-  void hit(int i, vec3 at_, vec3 dv, float dmg) {
+  void hit(int i, vec3 at_, vec3 dv, float dmg, int by = DR_PLAYER) {
     if (i >= NPC_N) {
       lawHit(i, at_, dv, dmg);
       return;
@@ -58851,7 +58878,7 @@ struct Life {
     if (!n.on) return;
     hitT[i] = gTime;
     n.hp -= dmg;
-    n.by = 0;
+    n.by = by;
     float k = len(dv);
     vec3 from = n.p - norm(flat(dv)) * 1.2f;
     if (n.rag >= 0) {
@@ -59632,8 +59659,10 @@ struct Life {
             n.hold = HD_CALL;
             talk = .5f;
             if (n.t > n.fuss) {
-              calls.push_back({n.from, gTime});
+              n.report.t = gTime;
+              calls.push_back(n.report);
               if (calls.size() > 8) calls.erase(calls.begin());
+              n.act = AC_CALL;  // A cheer may keep the phone up. Send the report only once.
             }
             break;
           case AC_CHAT:
@@ -59788,6 +59817,7 @@ struct Life {
           if (n.mode == M_WALK) {
             n.mode = M_ACT;
             n.act = AC_COPS;
+            n.report = {c.p, gTime, DR_PLAYER};
             n.goal = n.p;
             n.face = toYaw(c.p - n.p);
             n.from = c.p;
@@ -61016,7 +61046,7 @@ struct Police {
   int room();
   void barricade(float left);
   void crooks();
-  void answer(vec3 p);
+  void answer(const Life::Call &call);
   void stroll(Actor &n, float d, float dt);
   void tyres(float dt);
   void fly(float dt);
@@ -63198,12 +63228,10 @@ struct Havoc {
     vec3 c;
   };
   std::vector<Groan> groan;  // houses that are thinking about it
-  float seen = -1e9f, stumpT = 0;
-  struct Down {
-    float t0, r, h, dust;
-    vec3 c, col;
-    Poly p;
-    bool hit;
+  float stumpT = 0;
+  struct Down : World::Collapse {
+    float dust = 0;
+    bool hit = false;
   };
   std::vector<Down> down;
 
@@ -63234,8 +63262,8 @@ struct Havoc {
     if (src < 0 || kept(p)) return false;
     const int tile = W.sol[sol].tile;
     const Touch m = masonry(p, d);
-    if (!W.breach(p, n, sol, size, kind, m.col, m.mat, (uint32_t)(r.f() * 4e9f))) return false;
-    const Breach b = W.hurt.back();
+    Breach b;
+    if (!W.breach(p, n, sol, size, kind, m.col, m.mat, (uint32_t)(r.f() * 4e9f), &b)) return false;
     const float k = kind == HK_SAWN ? .45f : clampf(b.r / 2.3f, .5f, 1.15f);
     fx.wipe(b.c, b.r * 1.5f);
     fx.wreck(b.c, b.n, m.col, k);
@@ -63279,7 +63307,7 @@ struct Havoc {
     vec3 c{0, q->y1 * .5f, 0};
     for (vec2 v : q->p) c += vec3{v.x, 0, v.y} * (1.f / q->p.size());
     const bool goes = s >= 1;
-    if (goes) W.fell(tile, src, from, gTime + 1.9f, (uint32_t)(r.f() * 4e9f));
+    if (goes) W.fell(tile, src, from, gTime + 1.9f, (uint32_t)(r.f() * 4e9f), by);
     noiseAt(SX_GROAN, c, goes ? 1.2f : .8f, goes ? .85f : 1.1f);
     groan.push_back({tile, src, gTime, gTime, from});
     if (groan.size() > 6) groan.erase(groan.begin());
@@ -63409,17 +63437,9 @@ struct Havoc {
     f = norm(q.v);
     const float L = len(q.v) * dt;
     int sol = -1, car = -1, who = -1;
-    float t = W.ray(q.p, f, L, false, &sol);
+    float wire;
+    float t = W.ray(q.p, f, L, true, &sol, &wire);
     if (const float g = W.sight(q.p, f, t); g < t) t = g, sol = -1;  // the land is in the way
-    int thin = -1;  // chain link lets it through
-    if (const float w = W.ray(q.p, f, t, true, &thin); w < t && thin >= 0) {
-      const Solid &s = W.sol[thin];
-      const bool wire = s.surf == SF_METAL && s.prop < 0 && std::min(s.hx, s.hz) < .06f && std::max(s.hx, s.hz) > 1;
-      if (!wire)
-        t = w, sol = thin;
-      else
-        fx.sparks(q.p + f * w, f * 6, 14), noiseAt(SX_CHIP, q.p + f * w, .8f, 1.5f);
-    }
     const float u = carsRay(q.p, f, t, &car, q.t < .12f ? hero.veh : -1);
     if (car >= 0) t = u, sol = -1;
     for (int i = 0; i < NPC_ALL; i++) {
@@ -63436,6 +63456,10 @@ struct Havoc {
       t = s, who = i, sol = car = -1;
     }
     if (police.heli.on && len(police.heli.p - q.p) < 2.6f) t = 0, who = -2;
+    if (wire < L && wire <= t) {
+      fx.sparks(q.p + f * wire, f * 6, 14);
+      noiseAt(SX_CHIP, q.p + f * wire, .8f, 1.5f);
+    }
     fx.contrail(q.p + f * (L * .5f), f, lit);
     q.p += f * t;
     const float floor_ = W.ground(q.p.x, q.p.z, q.p.y + .4f).y, wet = waterY(q.p.x, q.p.z);
@@ -63518,17 +63542,16 @@ struct Havoc {
       fx.dust({m.x, r.r(CURB + 1, q->y1), m.y}, {0, -1.5f, 0}, .15f);
       if (const float l = len(flat(hero.p - g.c)); l < 40) player_shake = std::max(player_shake, .10f * (1 - l / 40));
     }
-    for (const World::Fall &f : W.falls)
-      if (f.t0 > seen) {
-        seen = f.t0;
-        down.push_back({f.t0, f.r, f.h, 0, f.c, f.col, f.p, false});
-        if (down.size() > 4) down.erase(down.begin());
-        gEvents.push(EV_COLLAPSE, f.c, f.r, -1, 0);
-        noiseAt(SX_BOOM, f.c, 1.2f, .55f);
-        noiseAt(SX_RUBBLE, f.c + vec3{3, 0, 0}, 1.2f, .62f);
-        noiseAt(SX_RUBBLE, f.c - vec3{3, 0, 0}, 1.2f, .8f);
-        fx.wipe(f.c + vec3{0, f.h * .5f, 0}, f.r + f.h * .5f);
-      }
+    down.erase(std::remove_if(down.begin(), down.end(), [](const Down &q) { return gTime - q.t0 > 5; }), down.end());
+    for (auto &f : W.pendingCollapses) {
+      gEvents.push(EV_COLLAPSE, f.c, f.r, -1, f.by);
+      noiseAt(SX_BOOM, f.c, 1.2f, .55f);
+      noiseAt(SX_RUBBLE, f.c + vec3{3, 0, 0}, 1.2f, .62f);
+      noiseAt(SX_RUBBLE, f.c - vec3{3, 0, 0}, 1.2f, .8f);
+      fx.wipe(f.c + vec3{0, f.h * .5f, 0}, f.r + f.h * .5f);
+      down.push_back({std::move(f)});
+    }
+    W.pendingCollapses.clear();
     for (Down &q : down) crumble(q, dt);
   }
   float player_shake = 0;  // read and emptied by the player
@@ -63560,12 +63583,12 @@ struct Havoc {
     for (int i = 0; i < NPC_ALL; i++)
       if (life.npc[i].on && in(q.p, life.npc[i].p, 2.5f)) {
         const vec3 e = norm(flat(life.npc[i].p - q.c) + vec3{.01f, 0, 0});
-        life.hit(i, life.npc[i].p + vec3{0, 1.4f, 0}, e * 5.f + vec3{0, 2.5f, 0}, .9f);
+        life.hit(i, life.npc[i].p + vec3{0, 1.4f, 0}, e * 5.f + vec3{0, 2.5f, 0}, .9f, q.by);
       }
     for (auto &c : cars.v)
       if (c.on && in(q.p, c.p, c.s().half.x * .7f)) {
         const bool under = World::within(q.p, {c.p.x, c.p.z});
-        cars.hurt(c.id, c.at({0, c.s().cy + c.s().half.y, 0}), {0, -1, 0}, under ? 1.f : .35f, 0);
+        cars.hurt(c.id, c.at({0, c.s().cy + c.s().half.y, 0}), {0, -1, 0}, under ? 1.f : .35f, q.by);
         c.v += norm(flat(c.p - q.c) + vec3{.01f, 0, 0}) * 4.f;
         if (under) cars.lift(c.id);
       }
@@ -63586,7 +63609,10 @@ struct Havoc {
     stump.clear();
     jolt.clear();
     for (Chunk &c : chunk) c = Chunk();
-    seen = gTime;
+    mine.clear();
+    bury = false;
+    player_shake = 0;
+    stumpT = 0;
   }
 
   // ---- the picture ----
@@ -63751,6 +63777,9 @@ struct Player {
 
   // ---- changing over from one way of getting about to another ----
   void place(vec3 p, float yaw) {
+    // A mission can move him to a checkpoint between a collapse and the next player tick.
+    havoc.bury = false;
+    havoc.player_shake = 0;
     hero.p = p;
     hero.p.y = floorAt(p, p.y + .5f);
     hero.v = hv = {0, 0, 0};
@@ -65024,7 +65053,7 @@ struct Player {
     }
     const vec3 l = c.local(at);
     if (l.x > s.axR - s.wheelR * .8f || l.y > s.cy + .12f) return;
-    c.health = std::max(0.f, c.health - .28f);
+    c.damage(.28f, DR_PLAYER);
     fx.sparks(at, d * -5.f, 14);
     fx.fire(at, d * -1.f + vec3{0, 1.2f, 0}, .5f, .5f);
     if (c.health <= 0) c.fireT = std::max(c.fireT, 4.6f);
@@ -67839,7 +67868,8 @@ void Police::crooks() {
   }
 }
 // Somebody has rung up about something that happened at p: a car comes to have a look, the one on patrol nearby or a new one.
-void Police::answer(vec3 p) {
+void Police::answer(const Life::Call &call) {
+  const vec3 p = call.p;
   for (auto &q : u)
     if (q.on && q.task == Squad::ANSWER) return;
   answerT = 40;
@@ -67853,7 +67883,7 @@ void Police::answer(vec3 p) {
   if (n < 0 && room() > 3 && spot(80, 150, 0, q, yaw)) n = unit(VK_POLICE, q, yaw, 2, Squad::ANSWER);
   if (n < 0) {
     answerT = 3;
-    life.calls.push_back({p, gTime - 5});
+    life.calls.push_back({p, gTime - 5, call.by});
     return;
   }
   Squad &m = u[n];
@@ -67897,13 +67927,19 @@ void Police::dispatch(float dt) {
     }
   }
   if ((answerT -= dt) <= 0 && !life.calls.empty()) {
+    // An unrelated disturbance can draw a patrol, but cannot reveal his position or bury a valid tip.
+    if (st > 0 && unseen > 1.2f) {
+      for (auto it = life.calls.rbegin(); it != life.calls.rend(); ++it)
+        if (it->by == DR_PLAYER && len(it->p - hero.p) < 40) {
+          last = it->p;
+          evade = std::max(0.f, evade - .25f);
+          break;
+        }
+    }
     const Life::Call q = life.calls.back();
     life.calls.clear();
-    if (st == 0 && !hero.busted && gTime - q.t < 30)
-      answer(q.p);
-    else if (st > 0 && unseen > 1.2f && len(q.p - hero.p) < 40)
-      last = q.p, evade = std::max(0.f, evade - .25f);
-  }  // while he is being looked for a call tells them where he was
+    if (st == 0 && !hero.busted && gTime - q.t < 30) answer(q);
+  }
   if (hero.busted || hero.dead) return;
   if ((rankT -= dt) <= 0) {
     rankT = .3f;
@@ -81426,6 +81462,20 @@ struct Saves {
   void options() const;
   void apply(const SaveData &d);
   std::array<long, 10> marks() const;  // 83_progress.inc, once the menus are known
+  // The city is already simulating behind the title screen.
+  static void resetDamage(const std::vector<Breach> &ruins) {
+    W.restore(ruins);
+    havoc.clear();
+    gEvents.now.clear();
+    gEvents.last.clear();
+    life.calls.clear();
+    life.calling = 0;
+    // Traffic and pedestrians can outlive a reset. Their old incidents belong to the previous scene.
+    for (auto &n : life.folk())
+      if (n.on && n.mode == Life::M_ACT && n.act == Life::AC_COPS) n.act = Life::AC_CALL;
+    for (Vehicle &c : cars.v)
+      if (c.on) c.blame = c.fatalBy = DR_NONE;
+  }
   void resume() {
     apply(held);
     start(true);
@@ -81883,6 +81933,7 @@ struct Front {
         snd.play(SX_TAPE, .35f, 0, 1.5f);
         switch (it[sel].second) {
           case 0:
+            if (title) saves.resetDamage({});
             act = RESUME;
             break;
           case 1:
@@ -82326,6 +82377,7 @@ void Saves::options() const {
   hud.seeded = false;
 }
 void Saves::anew() {
+  resetDamage({});
   if (front.startHour == held.hour) front.startHour = SaveData().hour;
   start(false);
 }
@@ -82460,8 +82512,7 @@ void Saves::apply(const SaveData &d) {
   sk8.best = d.combo;
   sk8.spots = d.skated;
   sk8.recent.clear();
-  W.restore(d.ruins);
-  havoc.clear();
+  resetDamage(d.ruins);
   // The first launcher comes loaded. An owned, empty tube must wait
   // for another pickup before it can reload.
   player.loaded = !hero.has[WP_RPG] || hero.ammo[WP_RPG] > 0;
