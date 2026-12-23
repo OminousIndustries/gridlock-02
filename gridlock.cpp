@@ -84252,10 +84252,10 @@ struct Window {
     const float s = plat::dots();
     switch (e.what) {
       case Do::KEY:
-        if (!e.down)
-          held.set(e.code, false, in);
-        else if (!e.again)
-          held.set(e.code, true, in);
+        // Win32 shares VK_RETURN. The first press of the other Enter can carry
+        // the repeat flag. Held still filters repeats by physical key.
+        if (!e.down || !e.again || (e.code == 36 && held.on[76]) || (e.code == 76 && held.on[36]))
+          held.set(e.code, e.down, in);
         return;
       case Do::MODS:
         held.set(SRC_SHIFT, e.down, in);
