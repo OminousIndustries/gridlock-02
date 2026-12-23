@@ -37735,6 +37735,7 @@ struct Vehicle {  // PARKED and RAIL cars turn into SIM ones when something hits
   uint32_t broken = 0, loose = 0;
   int lights = 0;
   bool engine = false, siren = false, wrecked = false, locked = false, stolen = false, mission = false;  // broken: bit per VehPart gone; loose: hanging on
+  bool smoldering = false;  // A wreck left over from the title scene has no fire in the new game.
   vec3 d[LN], dv[LN], set[LN];
   bool soft = false;
   int dent = -1;
@@ -37751,6 +37752,13 @@ struct Vehicle {  // PARKED and RAIL cars turn into SIM ones when something hits
                          // pin: nodes something is pressing on this tick; blame: the kind of driver who last hurt it
   float boil = 0,
         stuck = 0;  // boil: seconds of steam left in a burst radiator, below 0 once it is empty; stuck: seconds a horn goes on by itself after a crash
+  void wreck() {
+    wrecked = true;
+    health = 0;
+    burn = 1;
+    engine = siren = false;
+    idle = 0;
+  }
   // Replays need the last impact. The delayed explosion belongs to the hit that started the fire.
   void damage(float amount, int by) {
     if (amount <= 0) return;
@@ -52743,7 +52751,8 @@ static void upkeep(Vehicle &c, float dt) {
   }  // a burst radiator
   c.lights &= ~VL_FIRE;
   if (c.wrecked) {
-    c.fireT += dt;
+    c.fireT += dt;  // A driver uses this clock to decide when to get out, even after the fire is out.
+    if (!c.smoldering) return;
     if (c.fireT < 16) {
       float k = 1 - c.fireT / 16;
       c.lights |= VL_FIRE;
@@ -52789,13 +52798,9 @@ inline void Garage::hurt(int i, vec3 p, vec3 dir, float amount, int by) {  // a 
 inline void Garage::explode(int i, int by) {
   Vehicle &c = v[i];
   if (c.wrecked) return;
-  c.wrecked = true;
-  c.health = 0;
-  c.burn = 1;
+  c.wreck();
+  c.smoldering = true;
   c.fireT = 0;
-  c.engine = false;
-  c.siren = false;
-  c.idle = 0;
   vec3 at = c.at({0, c.s().cy, 0});
   gEvents.push(EV_WRECKED, at, 0, i, by);
   gEvents.push(EV_EXPLODE, at, 1, i, by);
@@ -58642,6 +58647,18 @@ struct Life {
     for (auto &n : folk())
       if (up(n) && !n.puppet && n.mode != M_COWER && len(n.p - p) < r_ && W.clear(n.p + vec3{0, 1.6f, 0}, p + vec3{0, 1.2f, 0})) c++;
     return c;
+  }
+  void clearReports() {
+    calls.clear();
+    calling = 0;
+    for (auto &n : folk()) {
+      if (!n.on) continue;
+      if (n.mode == M_ACT && n.act == AC_COPS) n.act = AC_CALL;
+      // An ejected driver can still be getting up, or chasing a car from the previous game.
+      n.by = DR_NONE;
+      n.car = -1;
+      if (n.mode == M_CHASE) resume(n);
+    }
   }
   // Somebody saw it, and somebody has a telephone.
   void report(vec3 at, float R, float share, int by = DR_PLAYER) {
@@ -67420,7 +67437,8 @@ bool Police::spot(float r0, float r1, int side, vec3 &p, float &yaw) {
 }
 bool Police::adopt() {  // a cruiser on its rounds joins in
   for (auto &c : cars.v)
-    if (c.on && c.kind == VK_POLICE && c.mode == VM_RAIL && !c.mission && len(c.p - (unseen < 1.2f ? hero.p : last)) < 130) {
+    if (c.on && c.kind == VK_POLICE && c.mode == VM_RAIL && !c.mission && !c.wrecked && c.health >= .10f &&
+        len(c.p - (unseen < 1.2f ? hero.p : last)) < 130) {
       bool mine = false;
       for (auto &q : u) mine |= q.on && q.car == c.id;
       if (mine) continue;
@@ -67870,16 +67888,23 @@ void Police::crooks() {
 // Somebody has rung up about something that happened at p: a car comes to have a look, the one on patrol nearby or a new one.
 void Police::answer(const Life::Call &call) {
   const vec3 p = call.p;
+  // A squad can outlive its cruiser. Dispatch must not switch a wreck's siren back on.
+  auto available = [](const Squad &s) {
+    if (!s.on || s.car < 0 || s.car >= VEH_MAX) return false;
+    const Vehicle &c = cars.v[s.car];
+    return c.on && c.gen == s.gen && c.driver != DR_PLAYER && !c.wrecked && c.health >= .10f;
+  };
   for (auto &q : u)
-    if (q.on && q.task == Squad::ANSWER) return;
+    if (q.task == Squad::ANSWER && available(q)) return;
   answerT = 40;
   int n = -1;
-  for (int i = 0; i < UNITS; i++) n = u[i].on && u[i].law && u[i].task == Squad::PATROL ? i : n;
+  for (int i = 0; i < UNITS; i++)
+    if (u[i].law && u[i].task == Squad::PATROL && available(u[i])) n = i;
   vec3 q;
   float yaw;
   if (n < 0 && adopt())
     for (int i = 0; i < UNITS; i++)
-      if (u[i].on && u[i].task == Squad::CHASE && u[i].foe < 0) n = i;
+      if (u[i].task == Squad::CHASE && u[i].foe < 0 && available(u[i])) n = i;
   if (n < 0 && room() > 3 && spot(80, 150, 0, q, yaw)) n = unit(VK_POLICE, q, yaw, 2, Squad::ANSWER);
   if (n < 0) {
     answerT = 3;
@@ -81468,13 +81493,20 @@ struct Saves {
     havoc.clear();
     gEvents.now.clear();
     gEvents.last.clear();
-    life.calls.clear();
-    life.calling = 0;
-    // Traffic and pedestrians can outlive a reset. Their old incidents belong to the previous scene.
-    for (auto &n : life.folk())
-      if (n.on && n.mode == Life::M_ACT && n.act == Life::AC_COPS) n.act = Life::AC_CALL;
-    for (Vehicle &c : cars.v)
-      if (c.on) c.blame = c.fatalBy = DR_NONE;
+    life.clearReports();
+    police.calls.clear();
+    police.answerT = 0;
+    if (police.heli.down || police.heli.hp <= 0) police.heli = Chopper{};
+    // Keep occupied slots and their driver clocks. Never explode an old car into the restored city.
+    for (Vehicle &c : cars.v) {
+      if (!c.on) continue;
+      c.blame = c.fatalBy = DR_NONE;
+      if (c.health > 0) continue;
+      c.wreck();
+      c.smoldering = false;
+      c.boil = c.stuck = 0;
+      c.lights &= ~(VL_FIRE | VL_SIREN | VL_HORN);
+    }
   }
   void resume() {
     apply(held);
