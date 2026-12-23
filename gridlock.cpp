@@ -42353,6 +42353,8 @@ static inline Str lower(Str s) {
 static inline num numOf(const Str &s) { return strtod(s.c_str(), nullptr); }
 // Phone saves also carry numbers as text inside Strip items. Validate them before clamps, casts or tempo scaling.
 static inline num savedNumber(const Str &s) {
+  // IFONE1 stores decimal numbers. Reject alternate bases accepted by just one host.
+  if (s.find_first_not_of("0123456789+-.eE") != Str::npos) return 0;
   char *end = nullptr;
   const num value = strtod(s.c_str(), &end);
   return end == s.c_str() + s.size() && std::isfinite(value) ? value : 0;
@@ -75084,6 +75086,8 @@ int kbMode = 0;
 Str padTyped;  // from the glass; read with the next frame, like any other key
 Vec<int> padPressed;
 void keyboard(num y) {
+  // Four rows end at y + 220, clear of the Home gesture below.
+  const num keyH = 48, pitch = 54;
   const Str rows[] = {"qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890", "@#$%&*()-", "!?'\":;/"};
   rr(0, y, 720, 260, 0, 0x17151f, .97);
   ln(0, y, 720, y, 1, WHITE, .10);
@@ -75094,27 +75098,27 @@ void keyboard(num y) {
     for (int i = 0; i < n; i++) {
       Str c = sub(q, i, 1);
       if (kbMode == 1) c = chr(ord(c, 0) - 32);
-      const num x = x0 + i * kw + 3, ky = y + 10 + r * 60;
-      const bool d = held(x, ky, kw - 6, 52);
-      rr(x, ky + 2, kw - 6, 52, 9, BLACK, .5);
-      rr(x, ky, kw - 6, 52, 9, d ? PINE : 0x3a3745);
-      txt(c, x + kw * .5 - 3, ky + 25, 23, 9.5, d ? INK : PAPER, 0);
-      if (tap(x, ky, kw - 6, 52)) {
+      const num x = x0 + i * kw + 3, ky = y + 10 + r * pitch;
+      const bool d = held(x, ky, kw - 6, keyH);
+      rr(x, ky + 2, kw - 6, keyH, 9, BLACK, .5);
+      rr(x, ky, kw - 6, keyH, 9, d ? PINE : 0x3a3745);
+      txt(c, x + kw * .5 - 3, ky + keyH * .5, 23, 9.5, d ? INK : PAPER, 0);
+      if (tap(x, ky, kw - 6, keyH)) {
         padTyped += c;
         blip(BL_KEY);
         if (kbMode == 1) kbMode = 0;
       }
     }
   }
-  const num b = y + 130;
-  if (button(12, b, 100, 52, kbMode == 1 ? "SHIFT" : "Shift", kbMode == 1 ? PINE : 0x2a2833, kbMode == 1 ? INK : PAPER, 15, 9)) kbMode = kbMode == 1 ? 0 : 1;
-  if (button(608, b, 100, 52, "\222", 0x2a2833, PAPER, 24, 9)) padPressed.push_back(KEY_BKSP);
-  const num l = y + 194;
-  if (button(12, l, 100, 52, kbMode == 2 ? "abc" : "123", 0x2a2833, PAPER, 16, 9)) kbMode = kbMode == 2 ? 0 : 2;
-  if (button(118, l, 60, 52, ",", 0x3a3745, PAPER, 22, 9)) padTyped += ",";
-  if (button(184, l, 352, 52, "space", 0x3a3745, PAPER, 16, 9)) padTyped += " ";
-  if (button(542, l, 60, 52, ".", 0x3a3745, PAPER, 22, 9)) padTyped += ".";
-  if (button(608, l, 100, 52, "return", PINE, INK, 16, 9)) padPressed.push_back(KEY_ENTER);
+  const num b = y + 10 + 2 * pitch;
+  if (button(12, b, 100, keyH, kbMode == 1 ? "SHIFT" : "Shift", kbMode == 1 ? PINE : 0x2a2833, kbMode == 1 ? INK : PAPER, 15, 9)) kbMode = kbMode == 1 ? 0 : 1;
+  if (button(608, b, 100, keyH, "\222", 0x2a2833, PAPER, 24, 9)) padPressed.push_back(KEY_BKSP);
+  const num l = y + 10 + 3 * pitch;
+  if (button(12, l, 100, keyH, kbMode == 2 ? "abc" : "123", 0x2a2833, PAPER, 16, 9)) kbMode = kbMode == 2 ? 0 : 2;
+  if (button(118, l, 60, keyH, ",", 0x3a3745, PAPER, 22, 9)) padTyped += ",";
+  if (button(184, l, 352, keyH, "space", 0x3a3745, PAPER, 16, 9)) padTyped += " ";
+  if (button(542, l, 60, keyH, ".", 0x3a3745, PAPER, 22, 9)) padTyped += ".";
+  if (button(608, l, 100, keyH, "return", PINE, INK, 16, 9)) padPressed.push_back(KEY_ENTER);
 }
 
 // ---- time ------------------------------------------------------------------
@@ -75851,7 +75855,15 @@ void appDraw() {
   if (S.app == A_GUIDE) guideDraw();
 }
 void camPower(bool on) { H->camOpen(on); }
+void clearKeys() {
+  pressed.clear();
+  padPressed.clear();
+  typed = "";
+  padTyped = "";
+  for (int i = 0; i < 16; i++) keyOn[i] = false;
+}
 void openApp(int a) {
+  clearKeys();
   S.app = a;
   S.open = 0;
   S.closing = false;
@@ -75862,6 +75874,8 @@ void openApp(int a) {
 }
 void goHome() {
   if (S.app < 0) return;
+  // Drawing continues through the close. Input belongs to neither app during that transition.
+  clearKeys();
   S.closing = true;
   S.drawerOn = false;
   synth().engine(0, 0);
@@ -75913,8 +75927,7 @@ void sysTick(num dt) {
     S.ready = false;
     S.bootT = S.unlock = 0;
     S.homeT = 0;
-    pressed.clear();
-    typed = "";
+    clearKeys();
     return;
   }
   if (!S.ready) {
@@ -79021,7 +79034,11 @@ void mapsDraw() {
   }
   uiOn = was && !modal;
   // hands on the map
-  const num top = G.going ? 150 : 112, low = G.have ? 660 : 800;
+  const num top = G.going ? 150 : 112, low = G.have ? 658 : 800;
+  const num by = (G.have ? 640 : 780) - 214;
+  // Pins and their labels are painted under the search, route and zoom controls.
+  const bool onMap = gestureInside(0, top, 720, low - top) &&
+                     !within(P.sx, P.sy, 652, by, 48, 210) && !within(P.x, P.y, 652, by, 48, 210);
   if (held(0, top, 720, low - top) && P.drag) {
     G.follow = false;
     const num c = cos(-G.a), s = sin(-G.a), dx = P.dx / G.k, dy = P.dy / G.k;
@@ -79073,7 +79090,7 @@ void mapsDraw() {
       txt(q.name, x + 15, y, 13.5, 21, WHITE, -1, .92);
       txt(q.name, x + 15, y, 13.5, 12, 0x3a3f50);
     }
-    if (tap(x - 16, y - 16, 32 + (G.k > .42 ? tw(q.name, 13.5) : 0), 32)) {
+    if (onMap && tap(x - 16, y - 16, 32 + (G.k > .42 ? tw(q.name, 13.5) : 0), 32)) {
       blip(BL_TAP);
       goTo(q.name, q.x, q.z);
     }
@@ -79085,7 +79102,7 @@ void mapsDraw() {
     marker(sX, sY - 60 * (1 - spring(G.pinT * 2.2)), 1.15, STOP);
   }
   // a tap on the open map drops a marker there
-  if (uiOn && P.up && !P.drag && within(P.x, P.y, 0, top, 640, low - top)) {
+  if (onMap && uiOn && P.up && !P.drag) {
     P.up = false;
     const num c = cos(-G.a), s = sin(-G.a), dx = (P.x - mCX) / G.k, dy = (P.y - mCY) / G.k, wx = G.x + dx * c - dy * s, wz = G.z + dx * s + dy * c;
     blip(BL_TAP);
@@ -79131,7 +79148,6 @@ void mapsDraw() {
     }
   }
   // the column of buttons
-  const num by = (G.have ? 640 : 780) - 214;
   for (int i = 0; i < 4; i++) {
     const num x = 652, y = by + i * 54;
     const bool on = i == 2 ? G.headUp : i == 3 ? G.follow : false;
@@ -79733,7 +79749,11 @@ num parseAtom() {
   const int c = peek();
   if ((c >= 48 && c <= 57) || c == 46) {
     const int a = pos;
-    while (pos < len(src) && ((ord(src, pos) >= 48 && ord(src, pos) <= 57) || ord(src, pos) == 46)) pos++;
+    while (pos < len(src) && ord(src, pos) >= 48 && ord(src, pos) <= 57) pos++;
+    if (pos < len(src) && ord(src, pos) == 46) {
+      pos++;
+      while (pos < len(src) && ord(src, pos) >= 48 && ord(src, pos) <= 57) pos++;
+    }
     if (c == 46 && pos == a + 1) wrong = true;
     if (pos < len(src) && ord(src, pos) == 69) {  // E is an exponent, e is Euler's number
       pos++;
@@ -79838,6 +79858,7 @@ num parseSum() {
   }
   return v;
 }
+bool calcInRange(num v) { return fabs(v) < 1e300; }
 num work(const Str &s) {  // sets wrong
   src = s;
   pos = 0;
@@ -79845,7 +79866,7 @@ num work(const Str &s) {  // sets wrong
   C.note = "";
   const num v = parseSum();
   peek();
-  if (pos < len(src) || !(fabs(v) < 1e300)) wrong = true;
+  if (pos < len(src) || !calcInRange(v)) wrong = true;
   return v;
 }
 Str tidy(num v) {  // twelve digits: 0.1 + 0.2 is 0.3 here. The E of a power of ten is large, e is Euler's
@@ -79993,10 +80014,15 @@ void calcDraw() {
       else if (k == "MC") C.mem = 0;
       else if (k == "MR") calcKey(tidy(C.mem));
       else if (k == "M+" && !C.full) {
-        const num v = work(C.in);
-        if (!wrong) {
-          C.mem += v;
+        const num next = C.mem + work(C.in);
+        if (wrong || !calcInRange(next)) {
+          C.bad = true;
+          if (!len(C.note)) C.note = wrong ? "That does not add up" : "Memory out of range";
+          blip(BL_FAIL, .5);
+        } else {
+          C.mem = next;
           C.fresh = true;
+          C.bad = false;
         }
       } else
         calcKey(k);
@@ -80866,12 +80892,8 @@ void sysPointer(int phase, num x, num y) {
   if (phase == 3) {  // the window lost the focus, or the phone was taken away: nothing half done may land later
     P.down = P.hit = P.up = P.drag = false;
     events.clear();
-    pressed.clear();
-    padPressed.clear();
-    typed = "";
-    padTyped = "";
+    clearKeys();
     wheelY = 0;
-    for (int i = 0; i < 16; i++) keyOn[i] = false;
     return;
   }
   Ev e;
@@ -80881,12 +80903,23 @@ void sysPointer(int phase, num x, num y) {
   if (len(events) < 200) events.push_back(e);
 }
 void sysKey(int code, bool down) {
-  if (code < 1 || code > 15) return;
+  if (S.closing || code < 1 || code > 15) return;
   if (down && len(pressed) < 40) pressed.push_back(code);
   keyOn[code] = down;
 }
 void sysText(int c) {
-  if (c >= 32 && c < 127 && len(typed) < 200) typed += chr(c);
+  if (S.closing || c < 32 || len(typed) >= 200) return;
+  if (c < 127) typed += chr(c);
+  else if (S.app == A_CALC) {
+    // The browser supplies Unicode code points. Convert familiar operators to keypad glyphs.
+    // Keep an invalid token for unknown characters so two numbers cannot silently join.
+    if (c == 0xd7 || c == 0xb7) typed += "*";
+    else if (c == 0xf7) typed += "/";
+    else if (c == 0x2212) typed += "-";
+    else if (c == 0x3c0) typed += chr(0x8c);
+    else if (c == 0x221a) typed += chr(0x8b);
+    else typed += "?";
+  }
 }
 // Closing apps still draw. Only the active editor can claim the keyboard.
 bool editingText() { return (S.app == A_MAIL && B.writing) || (S.app == A_MAPS && G.search); }
