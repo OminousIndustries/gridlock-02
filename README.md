@@ -9,6 +9,10 @@ New York City, fall 2002. Skate through Hell’s Kitchen, take a cab through Mid
 
 This is the game from Bijan Bowen’s Claude Opus 5.6 test. The entire game lives in [`gridlock.cpp`](gridlock.cpp). It generates the streets, vehicles, people, sound effects and music at startup.
 
+## Optional first-person edition on Apple Silicon
+
+See [macos-fps](macos-fps/) for the community Metal version, build instructions, screenshots and credits. The original single-file game below still builds independently.
+
 ## Run it on macOS
 
 You’ll need Apple’s Command Line Tools. If you don’t have them, run `xcode-select --install` in Terminal first.
