@@ -42441,6 +42441,7 @@ struct Shot {
 };
 struct Host {
   virtual ~Host() {}
+  virtual void resetKeys() {}                     // drop physical aliases and text repeat on focus changes
   virtual void clock(Clock &c) = 0;
   virtual int camState() { return 1; }             // 0 starting, 1 live, 2 permission refused, 3 no camera
   virtual num camAspect() = 0;                     // width / height of TX_CAM
@@ -75089,7 +75090,7 @@ void keyboard(num y) {
   // Four rows end at y + 220, clear of the Home gesture below.
   const num keyH = 48, pitch = 54;
   const Str rows[] = {"qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890", "@#$%&*()-", "!?'\":;/"};
-  rr(0, y, 720, 260, 0, 0x17151f, .97);
+  rr(0, y, 720, 840 - y, 0, 0x17151f, .97);
   ln(0, y, 720, y, 1, WHITE, .10);
   for (int r = 0; r < 3; r++) {
     const Str q = rows[r + (kbMode == 2 ? 3 : 0)];
@@ -75856,6 +75857,7 @@ void appDraw() {
 }
 void camPower(bool on) { H->camOpen(on); }
 void clearKeys() {
+  if (H) H->resetKeys();
   pressed.clear();
   padPressed.clear();
   typed = "";
@@ -79036,9 +79038,9 @@ void mapsDraw() {
   // hands on the map
   const num top = G.going ? 150 : 112, low = G.have ? 658 : 800;
   const num by = (G.have ? 640 : 780) - 214;
-  // Pins and their labels are painted under the search, route and zoom controls.
+  // A near miss beside Zoom should not replace a route with a dropped marker.
   const bool onMap = gestureInside(0, top, 720, low - top) &&
-                     !within(P.sx, P.sy, 652, by, 48, 210) && !within(P.x, P.y, 652, by, 48, 210);
+                     !within(P.sx, P.sy, 640, by, 80, 210) && !within(P.x, P.y, 640, by, 80, 210);
   if (held(0, top, 720, low - top) && P.drag) {
     G.follow = false;
     const num c = cos(-G.a), s = sin(-G.a), dx = P.dx / G.k, dy = P.dy / G.k;
@@ -79196,7 +79198,8 @@ void mapsDraw() {
     if (len(route_)) {
       const num leftM = fmax(0, G.total - (G.going ? G.done : 0)), sec = leftM / 10.5 + len(turns) * 4;
       txt(sec < 60 ? str(int(sec)) + " sec" : str(int(sec / 60)) + " min " + str(int(fmod(sec, 60))) + " s", 40, 720, 20, 12, 0x17805a);
-      txt(metres(leftM) + "  \203  " + str(imax(0, len(turns) - 1)) + " turns  \203  from " + fitTxt(roadAt(G.me.x, G.me.z), 15, 150), 160, 720, 15, 10, 0x6a6f80);
+      const int count = imax(0, len(turns) - 1);
+      txt(metres(leftM) + "  \203  " + str(count) + (count == 1 ? " turn" : " turns") + "  \203  from " + fitTxt(roadAt(G.me.x, G.me.z), 15, 150), 160, 720, 15, 10, 0x6a6f80);
       num x = 40;
       for (int i = 0; i < len(turns) && x < 470; i++) {  // the streets, in order
         const Str r = fitTxt(turns[i].road, 14, 120);
@@ -79230,19 +79233,23 @@ void mapsDraw() {
     }
   }
   if (!modal) {
+    grad(0, 806, 720, 34, 0, 0x2a3350, 0x2a3350, .92);
     uiOn = was;
     return;
   }
   // search
   uiOn = was;
-  G.query += typed;
+  if (len(typed)) G.query = sub(G.query + typed, 0, 96);
   typed = "";
   if (hasKey(KEY_BKSP) && len(G.query)) G.query = sub(G.query, 0, len(G.query) - 1);
-  rr(0, 0, 720, 840, 0, 0xf6f4ee, .98);
+  rr(0, 44, 720, 796, 0, 0xf6f4ee, .98);
   rr(16, 54, 688, 50, 25, WHITE);
   edge(16, 54, 688, 50, 25, 2, 0x1f6fff);
-  txt(len(G.query) ? G.query : Str("Where to?"), 40, 79, 19, 11, len(G.query) ? INK : 0x9a9fae);
-  if (fmod(S.t, 1) < .55) rr(42 + tw(G.query, 19), 66, 2, 26, 1, 0x1f6fff);
+  const num queryWidth = tw(G.query, 19), queryX = fmin(40, 596 - queryWidth);
+  clip(40, 55, 564, 48);
+  txt(len(G.query) ? G.query : Str("Where to?"), queryX, 79, 19, 11, len(G.query) ? INK : 0x9a9fae);
+  if (fmod(S.t, 1) < .55) rr(queryX + queryWidth + 2, 66, 2, 26, 1, 0x1f6fff);
+  unclip();
   if (button(612, 60, 82, 38, "Cancel", 0xe8e5dc, INK, 15, 19)) {
     G.search = false;
   }
@@ -82266,12 +82273,9 @@ struct Shell : Host {
     }
   }
   void release() {
-    os.pointer(3, cursor.x, cursor.y);
-    for (int &k : forwarding)
-      if (k) os.key(k, false), k = 0;
+    os.pointer(3, cursor.x, cursor.y);  // cancels the gesture and resets the keyboard
     pressed = false;
     touchAge = 1;
-    repeating = 0;
     shifted = false;
   }
   void type(int c) {
@@ -82284,6 +82288,10 @@ struct Shell : Host {
       }
     }
     os.text(v);
+  }
+  void resetKeys() override {
+    for (int &k : forwarding) k = 0;
+    repeating = 0;
   }
   bool forwarded(int code) const {
     for (int other : forwarding)
