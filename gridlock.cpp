@@ -15,6 +15,9 @@
 //  Objective-C runtime so the whole program stays plain C++.
 //  Progress is kept in ~/Library/Application Support/GRIDLOCK 02/save.txt
 //
+//  On Windows: run build.bat, see win/. F11 is full screen there, progress is kept in
+//  %APPDATA%\GRIDLOCK 02\save.txt
+//
 //  CONTROLS (always listed at the bottom of the screen; TAB shows all of them)
 //    W A S D / arrows  walk, drive, ride, steer      MOUSE ... look around
 //    F ............... get in, steal it, get out     G ....... skateboard on / off
@@ -34,10 +37,16 @@
 //    replays - pickups - jobs - screens and saved progress - game loop and window
 // ============================================================================
 
-#ifndef __APPLE__
-#error "This build targets macOS (Cocoa + OpenGL + Core Audio through the system frameworks)."
-#endif
-
+#if defined(_WIN32)
+#include "win/platform.h"  // stands in for the system frameworks of a Mac
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#elif !defined(__APPLE__)
+#error "This build targets macOS (Cocoa + OpenGL + Core Audio through the system frameworks) and Windows (see win/)."
+#else
 #define GL_SILENCE_DEPRECATION
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -55,6 +64,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -74,6 +84,18 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+static inline int mkdir(const char *p, int) { return _mkdir(p); }
+static inline int fsync(int f) { return _commit(f); }
+#define rename(from, to) (plat::replaceFile(from, to) ? 0 : -1)  // the one of the C library refuses when there is such a file already
+static const GLenum PAGE_ORDER = GL_BGRA;
+static const char *const FULL_KEY = "F11", *const THIS_MACHINE = "PC";
+#else
+#define O_BINARY 0
+static const GLenum PAGE_ORDER = GL_RGBA;
+static const char *const FULL_KEY = "CMD F", *const THIS_MACHINE = "Mac";
+#endif
 
 // ============================================================================
 //  1. CORE MATH
@@ -3597,7 +3619,11 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
   std::vector<CGContextRef> ctx;
   int cx = 4, cy = 4, rowH = 0;
   void turn() {
+#ifdef _WIN32
+    page.push_back((uint8_t *)plat::pages(BYTES));
+#else
     page.push_back((uint8_t *)mmap(nullptr, BYTES, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
+#endif
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     ctx.push_back(CGBitmapContextCreate(page.back(), N, N, 8, N * 4, cs, kCGImageAlphaPremultipliedLast));
     CGColorSpaceRelease(cs);
@@ -3641,10 +3667,14 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
         if (a && a < 255)
           for (int c = 0; c < 3; c++) px[i + c] = (uint8_t)std::min(255, px[i + c] * 255 / a);
       }
-      glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, (GLint)k, N, N, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, (GLint)k, N, N, 1, PAGE_ORDER, GL_UNSIGNED_BYTE, px);
       glFinish();
       CGContextRelease(ctx[k]);
+#ifdef _WIN32
+      plat::dropPages(px);
+#else
       munmap(px, BYTES);
+#endif
     }  // from the system and back to it: freed the usual way these pages would stay with the program
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -42324,7 +42354,11 @@ struct Mixer {
   Radio radio;
   std::atomic<bool> music{true};
   std::atomic<int> station{0};
+#ifdef _WIN32
+  void *unit = nullptr;
+#else
   AudioUnit unit = nullptr;
+#endif
   std::vector<Wave> bank[SX_N];
   std::atomic<bool> up[SX_N] = {}, songUp{false}, talkUp{false};
   Wave song, babble[4];
@@ -43356,6 +43390,18 @@ struct Audio : Mixer {
     while (!unit && !settled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Mixer::render(L, Rr, n);
   }  // offline: waits for the sounds to be made
+#ifdef _WIN32
+  void start() {
+    prepare();
+    radio.start((double)(time(nullptr) % 90000));
+    unit = plat::soundStart([](void *self, float *L, float *Rr, int n) { ((Audio *)self)->Mixer::render(L, Rr, n); }, this, (int)SR);
+  }
+  void stop() {
+    if (unit) {
+      plat::soundStop(unit);
+      unit = nullptr;
+    }
+#else
   static OSStatus cb(void *self, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32 n, AudioBufferList *io) {
     if (io->mNumberBuffers < 2) {
       for (UInt32 i = 0; i < io->mNumberBuffers; i++) memset(io->mBuffers[i].mData, 0, io->mBuffers[i].mDataByteSize);
@@ -43394,6 +43440,7 @@ struct Audio : Mixer {
       AudioComponentInstanceDispose(unit);
       unit = nullptr;
     }
+#endif
     job = SX_N + 3;
     join();
     radio.stop();
@@ -69869,7 +69916,7 @@ static const KeySheet &keySheet(int g) {
                                  {"Z", "Replay"},
                                  {"C", "Camera"},
                                  {"B", "Music on / off"},
-                                 {"CMD F", "Full screen"}}},
+                                 {FULL_KEY, "Full screen"}}},
                         DIAL = {"GAME",
                                 {{"M", "City map"},
                                  {"TAB", "This list"},
@@ -69877,7 +69924,7 @@ static const KeySheet &keySheet(int g) {
                                  {"Z", "Replay"},
                                  {"C", "Camera"},
                                  {"B", "Next radio station"},
-                                 {"CMD F", "Full screen"}}};
+                                 {FULL_KEY, "Full screen"}}};
   static const KeySheet S[GU_N] = {
       {"ON FOOT",
        IC_WALK,
@@ -72441,12 +72488,17 @@ struct Saves {
   }  // result: 1 written, 2 not
 
   static std::string folder() {
+#ifdef _WIN32
+    const std::string home = plat::home();
+    return home.empty() ? "" : home + "/GRIDLOCK 02";
+#else
     const char *h = getenv("HOME");
     if (!h || *h != '/') {
       const passwd *w = getpwuid(getuid());
       h = w ? w->pw_dir : nullptr;
     }
     return h && *h == '/' ? std::string(h) + "/Library/Application Support/GRIDLOCK 02" : "";
+#endif
   }
   static std::string text(SaveData d) {
     SaveOut o;
@@ -72483,7 +72535,7 @@ struct Saves {
     for (size_t i = 1; i <= dir.size(); i++)
       if (i == dir.size() || dir[i] == '/') mkdir(dir.substr(0, i).c_str(), 0755);
     const std::string to = dir + "/" + name, tmp = to + "." + std::to_string(getpid());
-    const int f = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int f = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
     if (f < 0) return false;
     size_t n = 0;
     while (n < s.size()) {
@@ -72841,7 +72893,7 @@ struct Front {
     if (!asked) return "";
     if (id == 7) return "The new game takes the place of the saved one.";
     if (id == 5 && !title)
-      return saves.lost          ? "The save file cannot be written on this Mac."
+      return saves.lost          ? fmt("The save file cannot be written on this %s.", THIS_MACHINE)
              : missions.cur >= 0 ? "The job you are on starts over next time."
                                  : "Next time you start at home, with all you have.";
     return "";
@@ -74086,7 +74138,9 @@ struct Pacer {
   }
 };
 
-#ifndef GAME_TEST
+#if !defined(GAME_TEST) && defined(_WIN32)
+#include "win/window.inl"
+#elif !defined(GAME_TEST)
 // ---- Cocoa, spoken through the Objective-C runtime --------------------------
 template <class Ret, class... A>
 static Ret msg(id o, const char *s, A... a) {
