@@ -1,0 +1,14 @@
+OnePlus CPH2649, GLES, Balanced 1782x810, same profile wrapper for both native libraries.
+120 warm-up and 360 measured frames per scene. Chronological order.
+v0.3 12-23 17:20:00.681 22938 23014 I GridLock: BENCH backend=GLES scene=Hudson size=1782x810 frames=360 fps=120.28 median=8.39ms p95=9.53ms GL=0
+v0.3 12-23 17:20:06.967 22938 23014 I GridLock: BENCH backend=GLES scene=street size=1782x810 frames=360 fps=79.96 median=12.31ms p95=14.49ms GL=0
+v0.3 12-23 17:20:25.334 24208 24232 I GridLock: BENCH backend=GLES scene=Hudson size=1782x810 frames=360 fps=121.02 median=8.42ms p95=9.33ms GL=0
+v0.3 12-23 17:20:31.845 24208 24232 I GridLock: BENCH backend=GLES scene=street size=1782x810 frames=360 fps=78.57 median=12.44ms p95=14.62ms GL=0
+v0.4 12-23 17:22:01.143 25578 25676 I GridLock: BENCH backend=GLES scene=Hudson size=1782x810 frames=360 fps=120.67 median=8.26ms p95=9.92ms GL=0
+v0.4 12-23 17:22:05.265 25578 25676 I GridLock: BENCH backend=GLES scene=street size=1782x810 frames=360 fps=127.18 median=7.58ms p95=10.88ms GL=0
+v0.4 12-23 17:22:19.950 26669 26708 I GridLock: BENCH backend=GLES scene=Hudson size=1782x810 frames=360 fps=157.31 median=6.23ms p95=7.09ms GL=0
+v0.4 12-23 17:22:24.264 26669 26708 I GridLock: BENCH backend=GLES scene=street size=1782x810 frames=360 fps=115.06 median=8.72ms p95=10.29ms GL=0
+v0.3 12-23 17:22:33.040 27382 27436 I GridLock: BENCH backend=GLES scene=Hudson size=1782x810 frames=360 fps=151.21 median=6.58ms p95=7.46ms GL=0
+v0.3 12-23 17:22:37.854 27382 27436 I GridLock: BENCH backend=GLES scene=street size=1782x810 frames=360 fps=103.65 median=9.76ms p95=11.07ms GL=0
+v0.4 12-23 17:22:46.440 27886 27941 I GridLock: BENCH backend=GLES scene=Hudson size=1782x810 frames=360 fps=158.65 median=6.14ms p95=6.97ms GL=0
+v0.4 12-23 17:22:51.158 27886 27941 I GridLock: BENCH backend=GLES scene=street size=1782x810 frames=360 fps=102.41 median=9.69ms p95=11.27ms GL=0

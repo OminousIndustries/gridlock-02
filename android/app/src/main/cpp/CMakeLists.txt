@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(gridlock LANGUAGES C CXX)
+file(GLOB VECTOR_SRC CONFIGURE_DEPENDS plutovg/source/*.c)
+add_library(gridlock SHARED gridlock.cpp gl_backend.cpp ${VECTOR_SRC})
+target_include_directories(gridlock PRIVATE plutovg/include)
+target_compile_features(gridlock PRIVATE cxx_std_17)
+target_compile_options(gridlock PRIVATE -O2 -g0 -fvisibility=hidden)
+target_link_libraries(gridlock PRIVATE android log EGL GLESv3 aaudio dl)

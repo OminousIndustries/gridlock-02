@@ -1,0 +1,51 @@
+plugins { id 'com.android.application' }
+
+// Optional native library staging directory for packaging separately built ABIs.
+def nativeDir = providers.gradleProperty('nativeDir').orNull
+android {
+    namespace 'org.gridlock.game'
+    compileSdk 35
+    ndkVersion '30.0.16248370'
+    defaultConfig {
+        applicationId 'org.gridlock.game'
+        minSdk 28
+        targetSdk 35
+        versionCode 4
+        versionName '0.4'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    }
+    buildFeatures { buildConfig = true }
+    buildTypes {
+        // Use the original local signing identity so test installs keep saves.
+        local {
+            debuggable false
+            signingConfig signingConfigs.debug
+        }
+        profile {
+            debuggable true
+            signingConfig signingConfigs.debug
+            applicationIdSuffix '.bench'
+        }
+        portable {
+            debuggable false
+            signingConfig signingConfigs.debug
+        }
+    }
+    if (nativeDir) {
+        sourceSets.main.jniLibs.srcDirs = [file('src/main/jniLibs'), file(nativeDir)]
+    } else {
+        externalNativeBuild {
+            cmake { path file('src/main/cpp/CMakeLists.txt'); version '4.1.2' }
+        }
+    }
+}
+
+// Only the 4 KiB build bundles the AOSP ANGLE binaries.
+androidComponents {
+    onVariants(selector().withBuildType('profile')) { variant ->
+        variant.packaging.jniLibs.excludes.add('**/libGLESv2_angle.so')
+    }
+    onVariants(selector().withBuildType('portable')) { variant ->
+        variant.packaging.jniLibs.excludes.add('**/libGLESv2_angle.so')
+    }
+}
