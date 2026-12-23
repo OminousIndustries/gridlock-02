@@ -34,10 +34,9 @@
 //    replays - pickups - jobs - screens and saved progress - game loop and window
 // ============================================================================
 
-#ifndef __APPLE__
-#error "This build targets macOS (Cocoa + OpenGL + Core Audio through the system frameworks)."
-#endif
-
+#ifdef __linux__
+#include "linux_graphics.h"
+#else
 #define GL_SILENCE_DEPRECATION
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -46,11 +45,16 @@
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl3.h>
 #include <OpenGL/gl3ext.h>
+#endif
 #include <dlfcn.h>
 #include <fcntl.h>
+#ifdef __linux__
+
+#else
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#endif
 #include <pwd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -3094,7 +3098,21 @@ struct Renderer {
   }
   bool lite =
       false;  // the last resort for slow graphics: coarser meshes sooner, no mirrored scene, no beams of light, no reflections of the screen on dry ground
+  enum Quality { NATIVE, BALANCED, PERFORMANCE, AUTO, QUALITY_COUNT };
+#ifdef __linux__
+  static constexpr int defaultQuality = NATIVE;
+#else
+  static constexpr int defaultQuality = AUTO;
+#endif
+  int quality = defaultQuality;
+  void setQuality(int q) {
+    quality = q;
+    calm = 0;
+    lite = q == PERFORMANCE;
+    scale = lite ? .5f : q == BALANCED ? .75f : 1.f;
+  }
   void pace() {
+    if (quality != AUTO) return;
     if (dozing) calm = 0;
     if (++calm < 12) return;
     float s = scale;
@@ -3549,6 +3567,28 @@ struct Paint {  // thin drawing helper around a CGContext, y up, pixels
   // Centred text, shrunk to fit maxW. align: -1 left, 0 centre, 1 right. outline > 0 draws a stroke behind the fill.
   void text(const char *s, const char *font, float size, float x, float y, unsigned c, float maxW = 1e9f, int align = 0, unsigned oc = 0, float outline = 0,
             float rot = 0) {
+#ifdef __linux__
+    cairo_save(g);
+    cairo_translate(g,x,y);
+    cairo_rotate(g,rot);
+    linuxFont(g,font,size);
+    double width=metrics(g,s).x_advance;
+    if(width>maxW && maxW>0){
+      linuxFont(g,font,size*maxW/width);
+      width=metrics(g,s).x_advance;
+    }
+    cairo_move_to(g,align<0?0:align>0?-width:-width/2,-metrics(g,"H").height/2);
+    cairo_text_path(g,s);
+    if(outline>0){
+      col(rgb(oc));
+      cairo_set_line_width(g,outline);
+      cairo_set_line_join(g,CAIRO_LINE_JOIN_ROUND);
+      cairo_stroke_preserve(g);
+    }
+    col(rgb(c));
+    cairo_fill(g);
+    cairo_restore(g);
+#else
     CFStringRef fs = CFStringCreateWithCString(nullptr, font, kCFStringEncodingUTF8), str = CFStringCreateWithCString(nullptr, s, kCFStringEncodingUTF8);
     for (int pass = 0; pass < 2; pass++) {
       CTFontRef f = CTFontCreateWithName(fs, size, nullptr);
@@ -3587,6 +3627,7 @@ struct Paint {  // thin drawing helper around a CGContext, y up, pixels
     }
     CFRelease(fs);
     CFRelease(str);
+#endif
   }
 };
 
@@ -42324,7 +42365,11 @@ struct Mixer {
   Radio radio;
   std::atomic<bool> music{true};
   std::atomic<int> station{0};
+#ifdef __linux__
+  SDL_AudioDeviceID unit = 0;
+#else
   AudioUnit unit = nullptr;
+#endif
   std::vector<Wave> bank[SX_N];
   std::atomic<bool> up[SX_N] = {}, songUp{false}, talkUp{false};
   Wave song, babble[4];
@@ -43356,6 +43401,35 @@ struct Audio : Mixer {
     while (!unit && !settled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Mixer::render(L, Rr, n);
   }  // offline: waits for the sounds to be made
+#ifdef __linux__
+  static void callback(void *self, Uint8 *stream, int bytes) {
+    float left[1024], right[1024];
+    float *dst = reinterpret_cast<float *>(stream);
+    for (int frames = bytes / (2 * sizeof(float)); frames > 0;) {
+      int n = std::min(frames, 1024);
+      static_cast<Audio *>(self)->Mixer::render(left, right, n);
+      for (int i = 0; i < n; ++i) {
+        *dst++ = left[i];
+        *dst++ = right[i];
+      }
+      frames -= n;
+    }
+  }
+  void start() {
+    prepare();
+    radio.start(double(time(nullptr) % 90000));
+    SDL_AudioSpec spec{};
+    spec.freq = SR;
+    spec.format = AUDIO_F32SYS;
+    spec.channels = 2;
+    spec.samples = 512;
+    spec.callback = callback;
+    spec.userdata = this;
+    unit = SDL_OpenAudioDevice(nullptr, 0, &spec, nullptr, 0);
+    if (unit) SDL_PauseAudioDevice(unit, 0);
+    else fprintf(stderr, "Audio unavailable: %s\n", SDL_GetError());
+  }
+#else
   static OSStatus cb(void *self, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32 n, AudioBufferList *io) {
     if (io->mNumberBuffers < 2) {
       for (UInt32 i = 0; i < io->mNumberBuffers; i++) memset(io->mBuffers[i].mData, 0, io->mBuffers[i].mDataByteSize);
@@ -43387,12 +43461,18 @@ struct Audio : Mixer {
       unit = nullptr;
     }
   }
+#endif
   void stop() {
     if (unit) {
+#ifdef __linux__
+      SDL_CloseAudioDevice(unit);
+      unit = 0;
+#else
       AudioOutputUnitStop(unit);
       AudioUnitUninitialize(unit);
       AudioComponentInstanceDispose(unit);
       unit = nullptr;
+#endif
     }
     job = SX_N + 3;
     join();
@@ -69225,7 +69305,7 @@ struct Ink {
     std::vector<uint8_t> out((size_t)N * NH, 0);
     World::parallel((int)job.size(), [&](int q) {
       Job &j = job[ord[q]];
-      const int w = j.w * 2, h = j.h * 2;
+      const int w = (j.w * 2 + 3) & ~3, h = j.h * 2;
       std::vector<uint8_t> a((size_t)w * h, 0);
       CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
       CGContextRef g = CGBitmapContextCreate(a.data(), w, h, 8, w, cs, kCGImageAlphaNone);
@@ -72281,6 +72361,8 @@ struct SaveData {
   double secs = 0, way[4] = {};
   bool gone = false, asked = false, pinned = false;  // gone: the Vesper at the barricade has been taken; asked: Murray has rung about his cars
   bool music = true, shake = true, invert = false, mute = false;
+  bool showStats = true;
+  int graphics = Renderer::defaultQuality;
   int gain = 2, sky = 0, view[2] = {};  // the options, which outlive a game. mute: car radios stay off; view: the cameras
   bool begun() const { return jobs || secs >= 1; }
   // Every line of the file: written, read and compared through this one list, what matters most first.
@@ -72326,6 +72408,8 @@ struct SaveData {
     v.num("shake", shake, 0, 1);
     v.num("invert", invert, 0, 1);
     v.num("mouse", gain, 0, 4);
+    v.num("performance_overlay", showStats, 0, 1);
+    v.num("graphics", graphics, 0, Renderer::QUALITY_COUNT - 1);
     v.num("weather", sky, 0, 3);
     v.num("radio_off", mute, 0, 1);
     v.row("camera", view, 2, 0, 2);
@@ -72446,7 +72530,11 @@ struct Saves {
       const passwd *w = getpwuid(getuid());
       h = w ? w->pw_dir : nullptr;
     }
+#ifdef __linux__
+    return h && *h == '/' ? std::string(h) + "/.gridlock02" : "";
+#else
     return h && *h == '/' ? std::string(h) + "/Library/Application Support/GRIDLOCK 02" : "";
+#endif
   }
   static std::string text(SaveData d) {
     SaveOut o;
@@ -72700,6 +72788,7 @@ struct Front {
   bool quit = false, title = true, direct = false, asked = false;
   Tally tally;  // asked: QUIT in the middle of a game wants a second press. direct: the map was opened from the game and closes back into it
   bool shake = true, invert = false;
+  bool showStats = true;
   int gain = 2, sky = 0;
   float startHour = 17.1f;  // options
   vec2 mouse{-1, -1};
@@ -72806,10 +72895,23 @@ struct Front {
       case 5:
         sky = (sky + d + 4) % 4;
         break;
+      case 6:
+        R.setQuality((R.quality + d + Renderer::QUALITY_COUNT) % Renderer::QUALITY_COUNT);
+        break;
+      case 7:
+        showStats = !showStats;
+        break;
     }
   }
-  static const int OPT_N = 6;
+#ifdef __linux__
+  static const int OPT_N = 8;
+#else
+  static const int OPT_N = 7;
+#endif
   std::string optValue(int i) const {
+    static const char *quality[] = {"NATIVE", "BALANCED", "PERFORMANCE", "AUTO"};
+    if (i == 7) return showStats ? "ON" : "OFF";
+    if (i == 6) return quality[R.quality];
     static const char *D[] = {"DAWN", "MORNING", "NOON", "AFTERNOON", "GOLDEN HOUR", "NIGHT", "MIDNIGHT"}, *S[] = {"AS IT COMES", "CLEAR", "RAIN", "FOG"},
                       *G[] = {"SLOW", "EASY", "NORMAL", "QUICK", "FAST"};
     return i == 0   ? snd.music ? "ON" : "OFF"
@@ -73071,7 +73173,7 @@ struct Front {
       ink.side(0, 0, W_ * .75f, H, C(Ink::NIGHT, .72f), C(Ink::NIGHT, 0));
     }
     const float bx = 392, bw = std::min(W_ - bx - 44, 900.f), by = title ? 262 : 160,
-                bh = std::min(H - by - 74, page == OPTIONS ? 98 + OPT_N * 48 - 14.f
+                bh = std::min(H - by - 74, page == OPTIONS ? 80 + OPT_N * 38 - 10.f
                                            : page == STATS ? 404.f
                                                            : 999.f);
     if (title) {
@@ -73132,22 +73234,22 @@ struct Front {
     Hud::list(tab, x + 26, y + 84, w - 50, h - 92, z);
   }
   void options(float x, float y, float w) {
-    static const char *N[OPT_N] = {"Music", "Camera shake", "Invert look", "Mouse speed", "Time of day", "Weather"};
-    static const int I[OPT_N] = {IC_RADIO, IC_TAPE, IC_CHEV, IC_ARROW, IC_SUN, IC_RAIN};
+    static const char *N[] = {"Music", "Camera shake", "Invert look", "Mouse speed", "Time of day", "Weather", "Graphics", "Performance (F3)"};
+    static const int I[] = {IC_RADIO, IC_TAPE, IC_CHEV, IC_ARROW, IC_SUN, IC_RAIN, IC_WRENCH, IC_TAPE};
     ink.text(FN_STEN, 25, x + 28, y + 32, C(Ink::CAB), "HOW YOU LIKE IT");
     ink.checkRow(x + 22, y + 56, w - 44, 3.6f, .85f);
     const float vw = 236, vx = x + w - vw - 30;
     valueX = vx + vw * .5f;
     for (int i = 0; i < OPT_N; i++) {
-      float yy = y + 98 + i * 48;
+      float yy = y + 82 + i * 38;
       bool on = i == opt;
-      if (on) ink.box(x + 18, yy - 21, w - 36, 42, 8, C(0x34313b));
+      if (on) ink.box(x + 18, yy - 19, w - 36, 38, 8, C(0x34313b));
       ink.icon(I[i], x + 46, yy, 23, C(on ? Ink::CAB : Ink::PAPER));
       ink.text(FN_BODY, 21, x + 74, yy, C(Ink::PAPER), N[i]);
       ink.box(vx, yy - 15, vw, 30, 6, C(on ? Ink::CAB : 0x24222a));
       ink.text(FN_CAPS, 17, vx + vw * .5f, yy + .5f, C(on ? Ink::NIGHT : Ink::PAPER), optValue(i), 0);
       for (float s : {-1.f, 1.f}) ink.icon(IC_CHEV, vx + vw * .5f + s * (vw * .5f - 15), yy, 12, C(on ? Ink::NIGHT : Ink::DUST), Ink::Fx(), s * PI / 2);
-      spots.push_back({x + 18, yy - 23, w - 36, 46, 200 + i});
+      spots.push_back({x + 18, yy - 19, w - 36, 38, 200 + i});
     }
   }
   static std::string miles(double m) { return m * 6.2137e-4 < 10 ? fmt("%.2f mi", m * 6.2137e-4) : fmt("%.1f mi", m * 6.2137e-4); }
@@ -73345,6 +73447,8 @@ void Saves::keep(SaveData &d) const {
   d.music = snd.music;
   d.shake = front.shake;
   d.invert = front.invert;
+  d.showStats = front.showStats;
+  d.graphics = R.quality;
   d.gain = front.gain;
   d.sky = front.sky;
   d.mute = ears.mute;
@@ -73356,6 +73460,8 @@ void Saves::options() const {
   snd.music = d.music;
   front.shake = d.shake;
   front.invert = d.invert;
+  front.showStats = d.showStats;
+  R.setQuality(d.graphics);
   front.gain = d.gain;
   front.sky = d.sky;
   ears.mute = d.mute;
@@ -73644,9 +73750,7 @@ struct Game {
     R.lastEye = {1e9f, 0, 0};
     for (bool &q : R.tqOn) q = false;
     R.gpuMs = 0;
-    R.calm = 0;
-    R.scale = 1;
-    R.lite = false;  // as if nothing had happened
+    R.setQuality(R.quality);
   }
   // A number that is none spreads to everything it touches. A car or a passer-by who has caught one is gone; the player is put back where he was well a moment
   // ago.
@@ -74087,6 +74191,9 @@ struct Pacer {
 };
 
 #ifndef GAME_TEST
+#ifdef __linux__
+#include "linux_window.h"
+#else
 // ---- Cocoa, spoken through the Objective-C runtime --------------------------
 template <class Ret, class... A>
 static Ret msg(id o, const char *s, A... a) {
@@ -74428,7 +74535,7 @@ struct Window {
     const double t0 = now();
     const float dt = pace.step(t0);
     place();
-    game.frame(dt, 0, pw, ph, scale * R.scale);
+    game.frame(dt, 0, pw, ph, (R.quality == Renderer::AUTO ? scale : 1.f) * R.scale);
     pace.cost(std::max((float)(now() - t0) * 1000, R.gpuMs));
     show();
     msg<void>(fp, "drain");
@@ -74534,4 +74641,5 @@ int main() {
   msg<void>(pool, "drain");
   return 0;
 }
+#endif
 #endif

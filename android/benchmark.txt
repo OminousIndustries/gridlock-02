@@ -1,0 +1,8 @@
+backend=ANGLE-Vulkan scene=Hudson size=1782x810 frames=360 fps=101.43 median=9.80ms p95=10.43ms GL=0
+backend=ANGLE-Vulkan scene=street size=1782x810 frames=360 fps=56.60 median=17.49ms p95=21.34ms GL=0
+backend=GLES scene=Hudson size=1782x810 frames=360 fps=150.20 median=6.61ms p95=7.96ms GL=0
+backend=GLES scene=street size=1782x810 frames=360 fps=143.73 median=6.84ms p95=8.57ms GL=0
+backend=ANGLE-Vulkan scene=Hudson size=1782x810 frames=360 fps=99.56 median=10.01ms p95=10.80ms GL=0
+backend=ANGLE-Vulkan scene=street size=1782x810 frames=360 fps=57.16 median=17.54ms p95=21.08ms GL=0
+backend=GLES scene=Hudson size=1782x810 frames=360 fps=151.30 median=6.53ms p95=7.55ms GL=0
+backend=GLES scene=street size=1782x810 frames=360 fps=144.29 median=6.81ms p95=8.65ms GL=0
