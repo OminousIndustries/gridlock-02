@@ -43,3 +43,11 @@ Press **G** to grab your skateboard, **W** to push and **Space** to ollie. Land 
 | Esc | Pause |
 
 Progress is saved in `~/Library/Application Support/GRIDLOCK 02/save.txt`.
+
+## What this branch adds
+
+- **Autumn on the streets.** The leaf particle system finally does its job: leaves let go of the street trees, ride the gusts down the avenues and settle on the pavement. Kick through a pile on the board and they burst.
+- **Six grabs instead of two.** Hold **N** or **M** to grab as before; hold **W** or **S** with them to take the nose or the tail. New grabs score more: Nosegrab, Tailgrab, Crail Grab, Stalefish.
+- **Switch tricks have their name on them.** Tricks ridden switch now say so — "Switch Kickflip" — and pay 10% more, matching the SWITCH badge on the score.
+- **Style is worth money.** A banked skate combo of 500+ pays a cut when no job is running, and BMX style at the wheel pays like car style.
+- **A bicycle-courier side job.** Ride to the **Courier Depot by Bryant Park** with anything on two wheels. A package waits at a kerb; run it across town before the clock runs out. Wipeouts dent the package and dent the fee; on-time runs in a row build a streak bonus. **E** ends the shift.

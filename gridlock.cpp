@@ -35472,6 +35472,27 @@ struct Fx {
   }
 
   // Advances everything to the moment of s. During a replay s comes from the past: the requests logged for the time in between are played back.
+  // ---- autumn, 2002: the street trees let go, the wind walks the leaves along ----
+  float leafT = 0;
+  void leaves(const Snap &s, float dt) {
+    if (gEnv.rain > .55f || gEnv.fog > .8f) return;
+    const float park = inPark(s.pos.x, s.pos.z) ? 2.6f : 1.f;
+    leafT += dt * (gEnv.night() > .5f ? 2.2f : 4.4f) * park * (1 - sat(gEnv.rain * 1.6f));
+    static const vec3 cs[] = {{.78f, .38f, .10f}, {.72f, .17f, .09f}, {.55f, .36f, .14f}, {.86f, .64f, .15f}};
+    while (leafT >= 1) {
+      leafT -= 1;
+      vec3 p{s.pos.x + r.r(-26, 26), s.pos.y + r.r(3.5f, 8), s.pos.z + r.r(-26, 26)};
+      if (p.y < 2.5f) p.y = 2.5f + r.r(0, 2);
+      vec3 v{sinf(gTime * .29f + p.z * .05f) * 1.3f + .4f, -r.r(.45f, .75f), cosf(gTime * .23f + p.x * .04f) * 1.0f};
+      add(p, v, r.r(9, 14), r.r(.045f, .085f), r.r(.06f, .11f), cs[r.i(4)], .92f, LEAF, 1.8f, .12f);
+    }
+    if (s.mode == PM_BOARD && len(s.vel) > 5 && r.chance(dt * 7))  // kick through a heap of settled leaves
+      for (int i = 0; i < 3; i++)
+        add(s.pos + vec3{0, .08f, 0} + r.dir() * .3f,
+            s.vel * r.r(.1f, .4f) + vec3{r.r(-1.2f, 1.2f), r.r(1.2f, 2.6f), r.r(-1.2f, 1.2f)}, r.r(1.5f, 3.5f),
+            r.r(.04f, .07f), .1f, cs[r.i(4)], .9f, LEAF, .35f, .3f);
+  }
+
   void step(const Snap &s, float dt) {
     if (dt <= 0) return;
     bool old = s.t < live - .004f;
@@ -35485,6 +35506,7 @@ struct Fx {
     if (!past) {
       live = s.t;
       sim(s, dt);
+      leaves(s, dt);
       return;
     }
     if (s.t < shown || s.t > shown + .15f) {
@@ -53923,6 +53945,7 @@ struct Combo {
   float timer = 0;
   int rail = -1;
 };
+static long gStylePay = 0;  // the last banked skate combo; paid out as style cash in Missions::step when no job is running
 struct TrickRec {
   bool valid = false, bail = false;
   long t0 = 0, t1 = 0;
@@ -54022,21 +54045,26 @@ struct Skater {
       tired = 0;
       bare = 0;
     }
-    float k = std::max(.4f, powf(.82f, (float)std::count(recent.begin(), recent.end(), name)));
-    recent.push_back(name);
+    // Riding switch is harder: name the trick for it and pay it a little more. The badge
+    // on the score already calls stance < 0 SWITCH, so the words follow it.
+    const bool sw = stance < 0 && name.compare(0, 7, "Switch ") != 0;
+    const std::string nm = sw ? "Switch " + name : name;
+    float k = std::max(.4f, powf(.82f, (float)std::count(recent.begin(), recent.end(), nm)));
+    recent.push_back(nm);
     if (recent.size() > 14) recent.erase(recent.begin());
-    int p = std::max(5, (int)lroundf(pts * k / 5) * 5);
+    int p = std::max(5, (int)lroundf(pts * k * (sw ? 1.1f : 1.f) / 5) * 5);
     cb.base += p;
-    if (fresh && std::count(cb.names.begin(), cb.names.end(), name) < 2) cb.mult++;
-    cb.names.push_back(name);
+    if (fresh && std::count(cb.names.begin(), cb.names.end(), nm) < 2) cb.mult++;
+    cb.names.push_back(nm);
     cb.timer = COMBO_T;
-    popup(name + "  +" + std::to_string(p), {1, .95f, .82f, 1}, 26);
+    popup(nm + "  +" + std::to_string(p), {1, .95f, .82f, 1}, 26);
   }
   void bank() {
     if (!cb.on) return;
     long v = (long)cb.base * std::max(1, cb.mult);
     score += v;
     best = std::max(best, v);
+    if (v >= 500) gStylePay = v;  // Missions::step pays it as style cash when nothing else is going on
     int m = cb.mult;
     lastBankT = 0;
     last.title = rec.title = comboTitle();
@@ -55231,7 +55259,9 @@ struct Skater {
       if (flipT >= flipDur) endFlip();
     }
     catchT += DT;
-    int gk = in.down[K_INDY] ? 1 : in.down[K_METHOD] ? 2 : 0;
+    // The lean keys pick which end of the board the hand takes: W nose, S tail.
+    int gk = in.down[K_INDY] ? (wantMod > 0 ? 3 : wantMod < 0 ? 4 : 1)
+                             : in.down[K_METHOD] ? (wantMod > 0 ? 5 : wantMod < 0 ? 6 : 2) : 0;
     if (gk && !flip && airT > .06f && (tl > .16f || grab)) {
       if (!grab) {
         grab = gk;
@@ -55240,7 +55270,9 @@ struct Skater {
       grabT += DT;
       if (!grabScored && grabT > .12f) {
         grabScored = true;
-        trick(grab == 1 ? "Indy Grab" : "Method", grab == 1 ? 120.f : 160.f);
+        static const char *gn[] = {"", "Indy Grab", "Method", "Nosegrab", "Tailgrab", "Crail Grab", "Stalefish"};
+        static const float gp[] = {0, 120.f, 160.f, 150.f, 150.f, 200.f, 200.f};
+        trick(gn[grab], gp[grab]);
         airTricks++;
       }
       if (grabScored) cb.base += 260 * DT;
@@ -59776,7 +59808,8 @@ void Skater::animate() {
     x = clampf(x + (on && tl > .19f ? DT : -DT) / .20f, 0, 1);
     return smooth(0, 1, x);
   };
-  const float gi = ramp(rig.indy, air && grab == 1), gm = ramp(rig.method, air && grab == 2);
+  const float gi = ramp(rig.indy, air && (grab == 1 || grab == 3 || grab == 4)),
+              gm = ramp(rig.method, air && (grab == 2 || grab == 5 || grab == 6));
   quat dq = qv;
   vec3 side = qrot(qv, {0, 0, 1});
   if (gi + gm > .001f) {
@@ -62251,7 +62284,7 @@ static void stuntStep(float dt) {
     int m = sk8.cb.mult;
     sk8.bank();
     sk8.rec.valid = false;
-    if (hero.mode == PM_CAR && v >= 200) {
+    if ((hero.mode == PM_CAR || hero.mode == PM_BIKE) && v >= 200) {
       hero.cash += v / 10;
       if (m > 1) gDash.say(fmt("STYLE x%d", m), "+$" + commas(v / 10), 0x7ae0ff, 2.6f);
       snd.play(SX_CASH, .4f);
@@ -66438,7 +66471,7 @@ static const std::vector<vec3> RUN_CARS = {{1804, 1, -763}, {1584, 1, -765}, {12
                                            {792, 1, 330},   {704, 1, 375},   {352, 1, 375},   {0, 1, 375},    {-350, 1, 375}, {-434, 1, 260}, {-434, 1, 86}};
 
 struct Missions {
-  enum { TAXI = 20, VIGIL, STREET, CROSS, TRICKS };
+  enum { TAXI = 20, VIGIL, STREET, CROSS, TRICKS, COURIER };
   int cur = -1, st = 0;
   float t = 0, total = 0;
   bool fresh = false, enter = false;
@@ -67002,6 +67035,7 @@ struct Missions {
   void street(float dt);
   void cross(float dt);
   void tricks(float dt);
+  void courier(float dt);
   void yard();
   void step(float dt);
   void sceneStep(float dt) {
@@ -68667,6 +68701,102 @@ void Missions::tricks(float dt) {
     fail("Time!");
 }
 
+// ---- the bicycle courier: a package at a kerb, a run across town, the clock and the potholes ----
+// Dispatch stands by Bryant Park. Pay follows the run's length, how clean the package
+// arrives and a streak of on-time runs; a wipeout dents the package, lateness pays nothing.
+void Missions::courier(float dt) {
+  Vehicle *c = mine();
+  if (!c || c->wrecked) {
+    noGoal("You need a bike for this. Any two wheels will do");
+    if ((num[7] += dt) > 8) quit("SHIFT DROPPED");
+    return;
+  }
+  num[7] = 0;
+  nurse(.5f);
+  if (gKeys.act && t > .5f) {
+    gKeys.act = false;
+    quit("END OF SHIFT");
+    return;
+  }
+  gDash.countName = "RUNS";
+  gDash.count = streak;
+  gDash.countMax = 0;
+  CastMember &a = act[0];
+  if (st == 0) {  // the package waits at a kerb, held by whoever signed for it
+    if (fresh || (!a.on && fmodf(t, 1) < dt)) {
+      vec3 p = kerb(hero.p, 35, 110);
+      if (p.y > -1e5f) {
+        mark[0] = p;
+        a.put(C_FARE, p, 0, r.next());
+        a.face = atan2f(hero.p.z - p.z, hero.p.x - p.x);
+        if (fresh) gDash.say("DISPATCH", "Package on the kerb. Ride over, pick it up, keep the rubber side down", 0xffb04a, 3);
+      }
+    }
+    if (!a.on) {
+      noGoal("Looking for a pickup... keep riding");
+      return;
+    }
+    goal(mark[0], "Pick up the package. E: end the shift", 2);
+    if (at(mark[0], 2.6f) && len(hero.v) < 1.4f) {
+      a.on = false;
+      snd.play(SX_DOOR);
+      next();
+    }
+  } else if (st == 1) {
+    if (fresh) {  // a lane far enough away to be worth the trip, on this side of the river
+      const Lane *l = nullptr;
+      for (int k = 0; k < 200 && !l; k++) {
+        const Lane &q = gMap.lane[r.i((int)gMap.lane.size())];
+        vec3 mid = q.p[q.p.size() / 2];
+        float d = len(flat(mid - hero.p));
+        bool nj = mid.x < -900, here = hero.p.x < -900;
+        if (q.link || q.len < 40 || d < 300 || d > 900 || nj != here || (mid.x > -900 && mid.x < -450)) continue;
+        l = &q;
+        mark[0] = mid;
+      }
+      if (!l) mark[0] = gMap.node[r.i((int)gMap.node.size())].p;
+      mark[0] += vec3{0, .5f, 0};
+      where = std::string(gMap.nameAt(mark[0])) + ", " + DS_NAME[districtAt(mark[0])];
+      float way = 0;
+      const auto w = gMap.route(hero.p, mark[0], c->fwd());
+      for (size_t i = 1; i < w.size(); i++) way += len(w[i] - w[i - 1]);
+      num[0] = std::max(30.f, way / 6.2f + 28);  // the clock, in seconds
+      num[1] = (float)(90 + (int)(way * .30f));  // the base fee
+      num[2] = 1;                                // the package's condition
+      num[3] = 0;                                // was he down last tick
+      gDash.say("DISPATCH", "Run it to " + where + ". Undamaged and on time is the whole job", 0xffb04a, 3);
+    }
+    num[0] -= dt;
+    gDash.timer = std::max(0.f, num[0]);
+    goal(mark[0], "Deliver to " + where, 3);
+    const bool down = hero.mode == PM_RAGDOLL || hero.dead;
+    if (down && num[3] < 1 && num[2] > .55f) {  // one wipeout dents the package, not five
+      num[3] = 1;
+      num[2] = std::max(.55f, num[2] - .25f);
+      static const char *ow[] = {"The package is not a coffee table!", "You delivered that one sideways.", "That crunch was the contents."};
+      gDash.say("DISPATCH", ow[r.i(3)], 0xffb04a, 2.5f);
+    }
+    if (!down) num[3] = 0;
+    if (num[0] <= 0) {
+      gDash.say("DISPATCH", "Too late. They gave the job to a rollerblader", 0xffb04a, 3);
+      streak = 0;
+      next(2);
+      return;
+    }
+    if (at(mark[0], 7) && len(hero.v) < 1.4f) {
+      streak++;
+      long d = (long)(num[1] * num[2] * (1 + .15f * std::min(streak, 10)) + num[0] * .8f);
+      shift += d;
+      places.pay(d, streak > 1 ? fmt("%d runs in a row", streak).c_str() : "Signed, sealed, delivered");
+      snd.play(SX_CASH, .5f);
+      next(2);
+    }
+  } else if (st == 2 && t > 3) {
+    a.on = false;
+    next(0);
+  }
+}
+
 // Lorraine takes any car that is on her list, whenever it rolls into the yellow bay.
 void Missions::yard() {
   if (len2(flat(hero.p - NJ_YARD)) > 100 * 100) return;
@@ -68723,6 +68853,9 @@ void Missions::side(float dt) {
       break;
     case TRICKS:
       tricks(dt);
+      break;
+    case COURIER:
+      courier(dt);
       break;
     default:
       break;
@@ -68848,6 +68981,11 @@ void Missions::idle(float dt) {
       sideBegin(TRICKS, i);
       return;
     }
+  if (spot({616, 1, 360}, 0xffb04a, BI_JOB, "COURIER DEPOT", "take a courier run: the longer the trip, the bigger the fee. Bring anything on two wheels",
+            c && c->s().cls != VC_CAR && !c->wrecked, "bring a bike, a BMX or any two wheels", 4)) {
+    sideBegin(COURIER);
+    return;
+  }
   if (c && (c->kind == VK_CAB || c->kind == VK_POLICE) && !c->wrecked && restT <= 0) {
     giftT = giftT < 0 ? 0 : giftT + dt;
     if (giftT < 7) gDash.hint(c->kind == VK_CAB ? "E: start a taxi shift" : "E: answer police calls", .2f);
@@ -68934,6 +69072,14 @@ void Missions::step(float dt) {
   fresh = enter;
   enter = false;
   pull = -1;
+  if (gStylePay > 0) {
+    if (cur < 0 && hero.mode == PM_BOARD) {  // no job is running and the board just banked: style is worth pocket money
+      hero.cash += gStylePay / 20;
+      gDash.say("STYLE", fmt("+$%s", commas(gStylePay / 20).c_str()), 0x7ae0ff, 2.2f);
+      snd.play(SX_CASH, .4f);
+    }
+    gStylePay = 0;
+  }
   if (cur >= 0) gDash.clearJob();
   if (cur >= 0 && cur < DEF_N)
     script(dt);
@@ -69910,8 +70056,8 @@ static const KeySheet &keySheet(int g) {
           {"U", "360 flip"},
           {"I", "Hardflip"},
           {"O", "Impossible"},
-          {"N", "Hold: indy grab"},
-          {"M", "Hold: method grab"}}},
+          {"N", "Hold: indy grab. With W: nose, S: tail"},
+          {"M", "Hold: method grab. With W: crail, S: stale"}}},
         {"BOARD", {{"G", "Step off"}, {"F", "Take a ride"}, {"R", "Back to the block"}}},
         GAME}},
       {"BMX",
