@@ -41,7 +41,7 @@ Press **F2** during play to lift and unfold the phone. On a Mac keyboard with br
 | Camera | Drag the viewfinder to aim. Use the slider to zoom. Click the shutter or press Space. |
 | OOrwell Maps | Pick a destination and follow the route on the city map. |
 | Mail | Write to a local character, save a draft or send something from The Strip. All mail stays in the game. |
-| Calculator | Type an expression and press Enter. Send the result to Sublevel to set the tempo. |
+| Calculator | In DEG mode, type `sin(30)` and press **Enter** to get `0.5`. Tap **AC** to clear. Send a result to Sublevel to set the tempo. |
 | Sublevel | Choose a kit, draw a pattern, chain bars and adjust the mix while it plays. Music continues with the phone folded. |
 | Walls | Pick a moving wallpaper and make it react to your beat. |
 

@@ -42351,6 +42351,12 @@ static inline Str lower(Str s) {
   return s;
 }
 static inline num numOf(const Str &s) { return strtod(s.c_str(), nullptr); }
+// Phone saves also carry numbers as text inside Strip items. Validate them before clamps, casts or tempo scaling.
+static inline num savedNumber(const Str &s) {
+  char *end = nullptr;
+  const num value = strtod(s.c_str(), &end);
+  return end == s.c_str() + s.size() && std::isfinite(value) ? value : 0;
+}
 static inline Str general(num v, int digits) {
   char b[64];
   snprintf(b, sizeof b, "%.*g", digits, v);
@@ -42675,9 +42681,10 @@ num synVoice(Synth &y, int i, const Trk &k, num reso) {
     v.z1 += (v.z0 - v.z1) * g;
     v.z2 += (v.z1 - v.z2) * g;
     v.z3 += (v.z2 - v.z3) * g;
-    const num gate = t < .004 ? t / .004 : exp(-fmax(0, t - .07) / (.05 + .35 * k.decay));
+    const num attack = .004;
+    const num gate = t < attack ? t / attack : exp(-fmax(0, t - .07) / (.05 + .35 * k.decay));
     o = tanh(v.z3 * (2.2 + 2.2 * reso + acc)) * gate * .85;
-    if (gate < .0006) v.on = false;
+    if (t >= attack && gate < .0006) v.on = false;  // the first sample of the attack is silent too
   } else {
     num x = 0;
     for (int j = 0; j < 8; j++) {
@@ -74937,7 +74944,7 @@ Vec<Ev> events;
 Vec<int> pressed;  // keys since the last frame, oldest first
 bool keyOn[16] = {};
 Str typed;
-bool uiOn = true, wantClose = false, focusText = false;
+bool uiOn = true, wantClose = false;
 num wheelY = 0, dtNow = 1 / 60.0;
 Vec<Item> strip;
 //#native
@@ -74945,6 +74952,7 @@ static Host *H = nullptr;
 //#end
 
 // ---- what the apps provide ----
+bool editingText();
 void miniTick(num dt);
 void miniDraw();
 void miniEnter();
@@ -74994,8 +75002,11 @@ bool hasKey(int k) {  // takes a key press if there is one
 
 // ---- touch -----------------------------------------------------------------
 bool within(num px, num py, num x, num y, num w, num h) { return px >= x && py >= y && px < x + w && py < y + h; }
+bool gestureInside(num x, num y, num w, num h) {
+  return within(P.sx, P.sy, x, y, w, h) && within(P.x, P.y, x, y, w, h);
+}
 bool tap(num x, num y, num w, num h) {
-  if (!uiOn || !P.up || P.drag || !within(P.sx, P.sy, x, y, w, h) || !within(P.x, P.y, x, y, w, h)) return false;
+  if (!uiOn || !P.up || P.drag || !gestureInside(x, y, w, h)) return false;
   P.up = false;
   return true;
 }
@@ -75706,8 +75717,8 @@ Str takeNow(const Item &it) {
   if (S.app == A_SUB) return subTake(it);
   if (S.app == A_CAM) return "The camera only gives";
   if (it.kind == IT_WALL) {
-    S.wall = idiv(it.a, 8) % 6;
-    S.pal = it.a % 8 % 6;
+    S.wall = int(clamp(idiv(it.a, 8), 0, 5));
+    S.pal = int(clamp(it.a % 8, 0, 5));
     return "Wallpaper: " + it.name;
   }
   num best = 0, sum = 0;
@@ -75853,7 +75864,6 @@ void goHome() {
   if (S.app < 0) return;
   S.closing = true;
   S.drawerOn = false;
-  focusText = false;
   synth().engine(0, 0);
 }
 void sysTick(num dt) {
@@ -75939,7 +75949,7 @@ void sysTick(num dt) {
   }
   if (!S.ready) return;
   if (hasKey(KEY_HOME)) goHome();
-  if (!focusText && S.app >= 0 && hasKey(KEY_TAB)) S.drawerOn = !S.drawerOn;
+  if (S.app >= 0 && !S.closing && !editingText() && hasKey(KEY_TAB)) S.drawerOn = !S.drawerOn;
   const bool back = hasKey(KEY_BACK);
   if (back) {
     if (S.drawerOn) S.drawerOn = false;
@@ -78558,8 +78568,10 @@ void camDraw() {
       return;
     }
     const num rows = ceil(len(shots) / 3.0), tot = rows * 226 + 10;
-    scroll(shotRoll, 0, y0, 720, 806 - y0, tot);
-    clip(0, y0, 720, 806 - y0);
+    const num height = 806 - y0;
+    scroll(shotRoll, 0, y0, 720, height, tot);
+    clip(0, y0, 720, height);
+    const bool inGallery = gestureInside(0, y0, 720, height);
     for (int i = 0; i < len(shots); i++) {
       const int k = len(shots) - 1 - i;
       const Snap &q = shots[k];
@@ -78569,7 +78581,7 @@ void camDraw() {
         rr(x + 8, y + 184, 104, 24, 12, 0xffc23c);
         txt("TEMPORARY", x + 60, y + 196, 12, 14, INK, 0);
       }
-      if (tap(x, y, 216, 216)) {
+      if (inGallery && tap(x, y, 216, 216)) {
         L.view = 2;
         L.at = k;
         L.sure = false;
@@ -78802,7 +78814,6 @@ void goTo(const Str &name, num x, num z) {
   G.ask = 0;
   G.search = false;
   G.pinT = 0;
-  focusText = false;
   route_.clear();
   turns.clear();
   G.follow = false;
@@ -79001,7 +79012,6 @@ void mapsDraw() {
   if (hasKey(KEY_BACK)) {
     if (G.search) {
       G.search = false;
-      focusText = false;
     } else if (G.have) {
       G.have = G.going = false;
       H->pin(false, 0, 0);
@@ -79116,7 +79126,6 @@ void mapsDraw() {
     if (tap(16, 54, 688, 50)) {
       G.search = true;
       G.query = "";
-      focusText = true;
       placeRoll.y = 0;
       blip(BL_TAP);
     }
@@ -79220,7 +79229,6 @@ void mapsDraw() {
   if (fmod(S.t, 1) < .55) rr(42 + tw(G.query, 19), 66, 2, 26, 1, 0x1f6fff);
   if (button(612, 60, 82, 38, "Cancel", 0xe8e5dc, INK, 15, 19)) {
     G.search = false;
-    focusText = false;
   }
   for (int i = -1; i < 4; i++) {
     const num x = 24 + (i + 1) * 134;
@@ -79247,7 +79255,7 @@ void mapsDraw() {
     txt(SPOT_KIND[q.kind & 3] + "  \203  " + cornerAt(q.x, q.z), 76, y + 41, 14, 10, 0x7a7f90);
     txt(metres(hypot(q.x - G.me.x, q.z - G.me.z)), 690, y + 29, 15, 11, 0x4a5064, 1);
     ln(76, y + 57.5, 700, y + 57.5, 1, 0xd8d5cc);
-    if (P.y < 160 + lh && P.sy > 160 && tap(0, y, 720, 58)) {
+    if (gestureInside(0, 160, 720, lh) && tap(0, y, 720, 58)) {
       blip(BL_TAP);
       goTo(q.name, q.x, q.z);
     }
@@ -79277,7 +79285,7 @@ bool mapsGive(Item &it) {
 }
 Str mapsTake(const Item &it) {
   mapsLoad();
-  if (it.kind == IT_PLACE) goTo(it.name, it.x, it.z);
+  if (it.kind == IT_PLACE) goTo(it.name, clamp(it.x, CT.x0, CT.x1), clamp(it.z, CT.z0, CT.z1));
   else {  // the numbers choose a place
     num s = 0;
     for (int i = 0; i < 16; i++) s += it.loop[i] * (i + 1) * 7.3;
@@ -79422,7 +79430,6 @@ void keepDraft() {
     say("Kept in Drafts");
   }
   B.writing = false;
-  focusText = false;
 }
 void sendNow() {
   if (B.who < 0) {
@@ -79453,7 +79460,6 @@ void sendNow() {
   B.writing = false;
   B.box = BOX_SENT;
   B.at = 0;
-  focusText = false;
   blip(BL_SENT);
   say("Sent to " + FRIENDS[l.who].name);
 }
@@ -79464,7 +79470,6 @@ void itemCard(const Item &it, num x, num y, num w) {
   txt("a " + ITEM_NAME[it.kind] + " from The Strip", x + 136, y + 44, 13, 10, MUTE);
 }
 void composeDraw() {
-  focusText = true;
   rr(0, 44, 720, 796, 0, 0xf6f4ee);
   if (hasKey(KEY_BACK)) {
     keepDraft();
@@ -79535,7 +79540,6 @@ void composeDraw() {
 }
 void mailDraw() {
   mailMake();
-  focusText = false;
   if (B.writing) {
     composeDraw();
     return;
@@ -79585,7 +79589,7 @@ void mailDraw() {
       if (!len(first) && len(q) > 9) first = q;
     txt(fitTxt(first, 13, 194), 62, y + 62, 13, 9.5, 0x7a7f90);
     ln(62, y + 87, 260, y + 87, 1, 0xdeDACE);
-    if (P.sy > 138 && P.y < 138 + lh && tap(0, y, 268, 88)) {
+    if (gestureInside(0, 138, 268, lh) && tap(0, y, 268, 88)) {
       blip(BL_TAP);
       B.at = show[i];
       l.read = true;
@@ -79693,7 +79697,7 @@ struct Tape {
 struct Calc {
   Str in, note;
   num ans = 0, mem = 0;
-  bool fresh = true, deg = true, bad = false;
+  bool fresh = true, deg = true, bad = false, full = false;
 };
 Calc C;
 Vec<Tape> tape;
@@ -79730,8 +79734,11 @@ num parseAtom() {
   if ((c >= 48 && c <= 57) || c == 46) {
     const int a = pos;
     while (pos < len(src) && ((ord(src, pos) >= 48 && ord(src, pos) <= 57) || ord(src, pos) == 46)) pos++;
-    if (pos + 1 < len(src) && ord(src, pos) == 69 && (ord(src, pos + 1) == 43 || ord(src, pos + 1) == 45)) {
-      pos += 2;
+    if (c == 46 && pos == a + 1) wrong = true;
+    if (pos < len(src) && ord(src, pos) == 69) {  // E is an exponent, e is Euler's number
+      pos++;
+      if (pos < len(src) && (ord(src, pos) == 43 || ord(src, pos) == 45)) pos++;
+      if (pos >= len(src) || ord(src, pos) < 48 || ord(src, pos) > 57) wrong = true;
       while (pos < len(src) && ord(src, pos) >= 48 && ord(src, pos) <= 57) pos++;
     }
     return numOf(sub(src, a, pos - a));
@@ -79741,9 +79748,13 @@ num parseAtom() {
     eat(")");  // a missing last bracket is forgiven
     return v;
   }
-  const Str fn[] = {"sin", "cos", "tan", "ln", "log", "\213", "abs"};
-  for (int i = 0; i < 7; i++)
+  const Str fn[] = {"sin", "cos", "tan", "ln", "log", "\213", "abs", "sqrt"};
+  for (int i = 0; i < 8; i++)
     if (eat(fn[i])) {
+      if (i != 5 && peek() != 40) {  // named functions take parentheses, the square root key need not
+        wrong = true;
+        return 0;
+      }
       const num v = parseAtom();
       if (i == 0) return near0(sin(v * k));
       if (i == 1) return near0(cos(v * k));
@@ -79754,13 +79765,13 @@ num parseAtom() {
       }
       if (i == 2) return near0(tan(v * k));
       if ((i == 3 || i == 4) && v <= 0) wrong = true;
-      if (i == 5 && v < 0) wrong = true;
+      if ((i == 5 || i == 7) && v < 0) wrong = true;
       if (wrong) return 0;
-      return i == 3 ? log(v) : i == 4 ? log(v) / log(10) : i == 5 ? sqrt(v) : fabs(v);
+      return i == 3 ? log(v) : i == 4 ? log(v) / log(10) : i == 6 ? fabs(v) : sqrt(v);
     }
-  if (eat("\214")) return PI;
+  if (eat("\214") || eat("pi")) return PI;
   if (eat("e")) return exp(1);
-  if (eat("Ans")) return C.ans;
+  if (eat("Ans") || eat("ans")) return C.ans;
   wrong = true;
   return 0;
 }
@@ -79806,7 +79817,7 @@ num parseMul() {
       share = false;
     } else {
       const int c = peek();  // 2(3), 2pi, 3sin(30): times is understood
-      if (c == 40 || c == 0x8c || c == 0x8b || c == 115 || c == 99 || c == 116 || c == 108 || c == 97 || c == 65 || c == 101) {
+      if (c == 40 || c == 0x8c || c == 0x8b || c == 115 || c == 99 || c == 116 || c == 108 || c == 97 || c == 65 || c == 101 || c == 112) {
         v *= parsePow();
         share = false;
       }
@@ -79850,7 +79861,18 @@ Str pretty(const Str &s) {
   }
   return o;
 }
+bool calcAppend(const Str &s) {
+  if (C.full || len(C.in) + len(s) > 60) {
+    C.bad = C.full = true;
+    C.note = "Line full. Delete or clear";
+    return false;
+  }
+  C.in += s;
+  return true;
+}
 void calcKey(const Str &k) {
+  if (C.full && k != "DEL" && k != "AC") return;  // never evaluate a truncated expression
+  C.full = false;
   const bool op = k == "+" || k == "-" || k == "*" || k == "/" || k == "^" || k == "!" || k == "%";
   C.bad = false;
   if (k == "=") {
@@ -79882,8 +79904,8 @@ void calcKey(const Str &k) {
   if (k == "DEL") {
     if (C.fresh) C.in = "";
     int n = 1;
-    const Str w[] = {"sin(", "cos(", "tan(", "log(", "abs(", "ln(", "Ans"};
-    for (int i = 0; i < 7; i++)
+    const Str w[] = {"sin(", "cos(", "tan(", "log(", "abs(", "ln(", "Ans", "ans", "sqrt(", "pi"};
+    for (int i = 0; i < 10; i++)
       if (len(C.in) >= len(w[i]) && sub(C.in, len(C.in) - len(w[i])) == w[i]) n = len(w[i]);
     if (len(C.in)) C.in = sub(C.in, 0, len(C.in) - n);
     C.fresh = false;
@@ -79901,16 +79923,13 @@ void calcKey(const Str &k) {
     while (i >= 0 && ord(C.in, i) >= 48 && ord(C.in, i) <= 57) i--;
     if (i >= 0 && ord(C.in, i) == 46) return;
   }
-  if (len(C.in) < 60) C.in += k;
+  calcAppend(k);
 }
 void calcDraw() {
-  // keys from outside
+  // Let the parser see the whole expression, including incomplete names and unknown characters.
   for (int i = 0; i < len(typed); i++) {
     const Str c = sub(typed, i, 1);
-    if (find("0123456789.+-*/^()!%e", c) >= 0) calcKey(c);
-    if (c == "=") calcKey("=");
-    if (c == "x") calcKey("*");
-    if (c == "c") calcKey("AC");
+    calcKey(c == "x" || c == "X" ? Str("*") : c == "E" ? c : lower(c));
   }
   typed = "";
   if (hasKey(KEY_ENTER)) calcKey("=");
@@ -79928,7 +79947,7 @@ void calcDraw() {
     if (y < 40 || y > 240) continue;
     txt(fitTxt(pretty(tape[i].sum), 17, 400), 44, y, 17, 10, 0x6a6452);
     txt("= " + pretty(tape[i].res), 676, y, 18, 13, 0x2a2620, 1);
-    if (tap(20, y - 14, 680, 28)) {
+    if (gestureInside(20, 58, 680, 166) && tap(20, y - 14, 680, 28)) {
       calcKey("AC");
       C.in = tape[i].res;
       C.fresh = false;
@@ -79973,7 +79992,7 @@ void calcDraw() {
       if (k == "D") C.deg = !C.deg;
       else if (k == "MC") C.mem = 0;
       else if (k == "MR") calcKey(tidy(C.mem));
-      else if (k == "M+") {
+      else if (k == "M+" && !C.full) {
         const num v = work(C.in);
         if (!wrong) {
           C.mem += v;
@@ -80006,7 +80025,7 @@ Str calcTake(const Item &it) {
     v = tidy(int(s * 100) / 100.0);
   }
   if (C.fresh) C.in = "";
-  C.in += v;
+  if (!calcAppend(v)) return C.note;
   C.fresh = false;
   C.bad = false;
   return it.kind == IT_NUMBER ? "Number: " + it.name : "Its sixteen steps add up to " + v;
@@ -80493,7 +80512,7 @@ Str subTake(const Item &it) {
   const int p = Q.cue;
   Str r;
   if (it.kind == IT_NUMBER) {
-    num v = fabs(numOf(it.data));
+    num v = fabs(savedNumber(it.data));
     if (v < 1e-9) v = 120;
     while (v < 60) v *= 2;
     while (v > 200) v /= 2;
@@ -80504,8 +80523,8 @@ Str subTake(const Item &it) {
       for (int t = 0; t < TRACKS; t++) {
         const int k = (i * TRACKS + t) * 3;
         Step &s = Q.pat[p][t][i];
-        s.vel = ord(it.data, k) - 48;
-        s.note = ord(it.data, k + 1) - 97;
+        s.vel = int(clamp(ord(it.data, k) - 48, 0, 3));
+        s.note = int(clamp(ord(it.data, k + 1) - 97, 0, 24));
         s.slide = ord(it.data, k + 2) == 115;
       }
     r = "Pattern " + sub("ABCDEFGH", p, 1) + " is now " + it.name;
@@ -80698,7 +80717,7 @@ Str nextWord() {
   wordAt++;
   return wordAt <= len(words) ? words[wordAt - 1] : Str("0");
 }
-num nextNum() { return numOf(nextWord()); }
+num nextNum() { return savedNumber(nextWord()); }
 int nextInt(int lo, int hi) { return int(clamp(nextNum(), lo, hi)); }
 Str itemText(const Item &it) {
   Str o = str(it.kind) + " " + str(it.tint) + " " + str(it.a) + " " + esc(it.name) + " " + esc(it.data) + " " + fix(it.x, 1) + " " + fix(it.z, 1);
@@ -80869,7 +80888,9 @@ void sysKey(int code, bool down) {
 void sysText(int c) {
   if (c >= 32 && c < 127 && len(typed) < 200) typed += chr(c);
 }
-bool sysWantsText() { return S.ready && S.app >= 0 && (focusText || S.app == A_CALC); }
+// Closing apps still draw. Only the active editor can claim the keyboard.
+bool editingText() { return (S.app == A_MAIL && B.writing) || (S.app == A_MAPS && G.search); }
+bool sysWantsText() { return S.ready && !S.closing && (S.app == A_CALC || editingText()); }
 bool sysWantsKeys() { return S.ready && S.app >= 0; }
 // ---- the face it shows to the host -----------------------------------------
 const Atlas &atlas() {
