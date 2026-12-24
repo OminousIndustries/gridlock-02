@@ -4,6 +4,9 @@ on:
   push:
     paths:
       - '**.cpp'
+  workflow_dispatch: 
+
+
 
 permissions:
   contents: write
