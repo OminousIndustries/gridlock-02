@@ -1,0 +1,7 @@
+gridlock
+gridlock.exe
+*.exe
+*.o
+*.obj
+*.pdb
+.DS_Store
