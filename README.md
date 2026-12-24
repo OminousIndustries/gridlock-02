@@ -9,20 +9,19 @@ New York City, fall 2002. Skate through Hell’s Kitchen, take a cab through Mid
 
 This is the game from Bijan Bowen’s Claude Opus 5.6 test. The entire game lives in [`gridlock.cpp`](gridlock.cpp). It generates the streets, vehicles, people, sound effects and music at startup.
 
-## Run it on macOS
+## Build and run
 
-You’ll need Apple’s Command Line Tools. If you don’t have them, run `xcode-select --install` in Terminal first.
-
-Choose **Code → Download ZIP**, unzip the folder, then open Terminal in the folder containing `gridlock.cpp` and run
+Install CMake, Ninja, a C++17 compiler, OpenGL, SDL3, SDL3_image, SDL3_ttf and OpenAL. The build uses their CMake packages when available and fetches missing dependencies with FetchContent.
 
 ```sh
-clang++ -std=c++17 -O2 gridlock.cpp -o gridlock \
-  -framework Cocoa -framework OpenGL -framework CoreText \
-  -framework CoreGraphics -framework AudioToolbox
-./gridlock
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/gridlock
 ```
 
-The game uses macOS frameworks and needs no extra assets or libraries.
+To use only system packages, configure with `-DGRIDLOCK_FETCH_FALLBACK=OFF`. SDL_ttf uses installed TrueType fonts; set `GRIDLOCK_FONT_DIR` to a directory containing the DejaVu font files if they are not in a standard font directory.
+
+Every street, car, person, sign, sound and song is generated at startup; no game assets are required.
 
 ## First ride
 
@@ -41,5 +40,9 @@ Press **G** to grab your skateboard, **W** to push and **Space** to ollie. Land 
 | Z | Replay the last trick, stunt or crash |
 | Tab | Show all controls |
 | Esc | Pause |
+| Gamepad left stick / D-pad | Move or steer |
+| Gamepad right stick | Look around |
+| A / B / X / Y | Jump / skateboard / fire / interact |
+| Start / Back | Confirm / pause |
 
-Progress is saved in `~/Library/Application Support/GRIDLOCK 02/save.txt`.
+Progress is saved in SDL’s platform preference directory for `gridlock/02`.
