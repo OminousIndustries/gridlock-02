@@ -1,0 +1,49 @@
+GRIDLOCK '02 Source Code Structure
+=====================================
+
+gridlock.cpp (3.2M, 74,537 lines) [ORIGINAL - PRESERVED]
+│
+└── src/
+    ├── main.cpp (4K) - Entry point
+    ├── preamble.hpp (4K) - Framework includes & headers
+    │
+    ├── CORE SYSTEMS
+    │   ├── core_math.hpp (12K) - Section 1: Math utilities
+    │   └── renderer.hpp (192K) - Section 2: 3D rendering
+    │
+    ├── CONTENT
+    │   ├── signage_text.hpp (16K) - Section 3: Text rendering
+    │   ├── the_map.hpp (64K) - Section 4: City layout
+    │   └── the_world.hpp (1.1M) - Section 5: World generation
+    │
+    ├── ENTITIES
+    │   ├── characters.hpp (120K) - Section 6: NPCs
+    │   ├── vehicles.hpp (304K) - Section 7: Vehicle physics
+    │   ├── computer_drivers.hpp (32K) - Section 10: AI drivers
+    │   ├── street_life.hpp (176K) - Section 11: Crowd simulation
+    │   ├── police.hpp (12K) - Section 12: Law enforcement
+    │   └── traffic.hpp (88K) - Section 16: Traffic system
+    │
+    ├── GAMEPLAY
+    │   ├── audio.hpp (252K) - Section 8: Sound & music
+    │   ├── driving_crashing.hpp (176K) - Section 9: Vehicle physics
+    │   ├── skating.hpp (56K) - Section 13: Skateboard system
+    │   ├── player.hpp (192K) - Section 14: Player controller
+    │   ├── missions.hpp (112K) - Section 18: Mission system
+    │   └── things_to_find.hpp (44K) - Section 17: Collectibles
+    │
+    ├── UI & VISUALS
+    │   ├── replay_camera.hpp (104K) - Section 15: Replay system
+    │   ├── hud.hpp (64K) - Section 20: User interface
+    │   ├── city_plan.hpp (40K) - Section 21: Map display
+    │   └── ink.hpp (36K) - Section 19: Visual effects
+    │
+    ├── SYSTEMS
+    │   ├── saved_progress.hpp (16K) - Section 22: Save/load
+    │   └── front_end.hpp (36K) - Section 23: Menus
+    │
+    └── game_loop_window.hpp (40K) - Section 24: Main loop
+
+
+Total: 26 files, ~3.3MB total source code
+Build command: clang++ -std=c++17 -O2 src/main.cpp -o gridlock [frameworks...]
