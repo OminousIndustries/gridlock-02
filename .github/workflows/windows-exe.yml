@@ -1,0 +1,34 @@
+name: Windows exe
+
+on:
+  push:
+    paths:
+      - '**.cpp'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-exe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build Windows executable
+        run: bash cpp2exe.sh gridlock.cpp windows/Gridlock02.exe
+      - name: Commit Windows executable
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add windows/Gridlock02.exe
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "Update Windows executable"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
