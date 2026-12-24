@@ -34,10 +34,19 @@
 //    replays - pickups - jobs - screens and saved progress - game loop and window
 // ============================================================================
 
-#ifndef __APPLE__
-#error "This build targets macOS (Cocoa + OpenGL + Core Audio through the system frameworks)."
+#if !defined(__APPLE__) && !defined(_WIN32)
+#error "This build targets macOS (Cocoa + OpenGL + Core Audio) or Windows (Win32 + OpenGL + Direct2D/DirectWrite + waveOut)."
 #endif
 
+#ifdef _WIN32
+#include "win/win_gl.h"
+#include <direct.h>
+#include <io.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <process.h>
+#include "win/win_cg.h"
+#else
 #define GL_SILENCE_DEPRECATION
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -55,6 +64,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -3597,7 +3607,11 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
   std::vector<CGContextRef> ctx;
   int cx = 4, cy = 4, rowH = 0;
   void turn() {
+#ifdef _WIN32
+    page.push_back((uint8_t *)VirtualAlloc(nullptr, BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+#else
     page.push_back((uint8_t *)mmap(nullptr, BYTES, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
+#endif
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     ctx.push_back(CGBitmapContextCreate(page.back(), N, N, 8, N * 4, cs, kCGImageAlphaPremultipliedLast));
     CGColorSpaceRelease(cs);
@@ -3636,6 +3650,10 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
                    nullptr);  // all sizes at once, and every page waited for: else the driver keeps two more copies of the lot, 400 MB
     for (size_t k = 0; k < page.size(); k++) {
       uint8_t *px = page[k];
+#ifdef _WIN32
+      CGContextRelease(ctx[k]);
+      ctx[k] = nullptr;
+#endif
       for (size_t i = 0; i < BYTES; i += 4) {
         int a = px[i + 3];
         if (a && a < 255)
@@ -3643,8 +3661,12 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
       }
       glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, (GLint)k, N, N, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
       glFinish();
+#ifdef _WIN32
+      VirtualFree(px, 0, MEM_RELEASE);
+#else
       CGContextRelease(ctx[k]);
       munmap(px, BYTES);
+#endif
     }  // from the system and back to it: freed the usual way these pages would stay with the program
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -42324,7 +42346,15 @@ struct Mixer {
   Radio radio;
   std::atomic<bool> music{true};
   std::atomic<int> station{0};
+#ifdef _WIN32
+  HWAVEOUT waveOut = nullptr;
+  HANDLE waveEv = nullptr;
+  std::thread waveThr;
+  std::atomic<bool> waveRun{false};
+  bool waveFloat = true;
+#else
   AudioUnit unit = nullptr;
+#endif
   std::vector<Wave> bank[SX_N];
   std::atomic<bool> up[SX_N] = {}, songUp{false}, talkUp{false};
   Wave song, babble[4];
@@ -43353,9 +43383,105 @@ struct Audio : Mixer {
     crew.clear();
   }
   void render(float *L, float *Rr, int n) {
+#ifdef _WIN32
+    while (!waveOut && !settled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#else
     while (!unit && !settled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
     Mixer::render(L, Rr, n);
   }  // offline: waits for the sounds to be made
+#ifdef _WIN32
+  void start() {
+    prepare();
+    radio.start((double)(time(nullptr) % 90000));
+    waveEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!waveEv) return;
+    WAVEFORMATEX wf = {};
+    wf.wFormatTag = 3 /* WAVE_FORMAT_IEEE_FLOAT */;
+    wf.nChannels = 2;
+    wf.nSamplesPerSec = (DWORD)SR;
+    wf.wBitsPerSample = 32;
+    wf.nBlockAlign = wf.nChannels * (wf.wBitsPerSample / 8);
+    wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
+    waveFloat = true;
+    if (waveOutOpen(&waveOut, WAVE_MAPPER, &wf, (DWORD_PTR)waveEv, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+      wf.wFormatTag = WAVE_FORMAT_PCM;
+      wf.wBitsPerSample = 16;
+      wf.nBlockAlign = wf.nChannels * (wf.wBitsPerSample / 8);
+      wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
+      waveFloat = false;
+      if (waveOutOpen(&waveOut, WAVE_MAPPER, &wf, (DWORD_PTR)waveEv, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+        waveOut = nullptr;
+        CloseHandle(waveEv);
+        waveEv = nullptr;
+        return;
+      }
+    }
+    waveRun = true;
+    waveThr = std::thread([this]() {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+      constexpr int FRAMES = 512, BUFS = 4;
+      float L[FRAMES], Rr[FRAMES];
+      std::vector<float> fbuf[BUFS];
+      std::vector<int16_t> sbuf[BUFS];
+      WAVEHDR hdr[BUFS] = {};
+      for (int i = 0; i < BUFS; i++) {
+        if (waveFloat) {
+          fbuf[i].assign(FRAMES * 2, 0.f);
+          hdr[i].lpData = (LPSTR)fbuf[i].data();
+          hdr[i].dwBufferLength = (DWORD)(FRAMES * 2 * sizeof(float));
+        } else {
+          sbuf[i].assign(FRAMES * 2, 0);
+          hdr[i].lpData = (LPSTR)sbuf[i].data();
+          hdr[i].dwBufferLength = (DWORD)(FRAMES * 2 * sizeof(int16_t));
+        }
+        waveOutPrepareHeader(waveOut, &hdr[i], sizeof(WAVEHDR));
+        waveOutWrite(waveOut, &hdr[i], sizeof(WAVEHDR));
+      }
+      while (waveRun) {
+        bool wrote = false;
+        for (int i = 0; i < BUFS && waveRun; i++) {
+          if (hdr[i].dwFlags & WHDR_DONE) {
+            Mixer::render(L, Rr, FRAMES);
+            if (waveFloat) {
+              for (int k = 0; k < FRAMES; k++) {
+                fbuf[i][k * 2 + 0] = L[k];
+                fbuf[i][k * 2 + 1] = Rr[k];
+              }
+            } else {
+              for (int k = 0; k < FRAMES; k++) {
+                float a = clampf(L[k], -1.f, 1.f), b = clampf(Rr[k], -1.f, 1.f);
+                sbuf[i][k * 2 + 0] = (int16_t)(a * 32767.f);
+                sbuf[i][k * 2 + 1] = (int16_t)(b * 32767.f);
+              }
+            }
+            waveOutWrite(waveOut, &hdr[i], sizeof(WAVEHDR));
+            wrote = true;
+          }
+        }
+        if (!wrote) WaitForSingleObject(waveEv, 20);
+      }
+      waveOutReset(waveOut);
+      for (int i = 0; i < BUFS; i++) waveOutUnprepareHeader(waveOut, &hdr[i], sizeof(WAVEHDR));
+    });
+  }
+  void stop() {
+    if (waveOut) {
+      waveRun = false;
+      if (waveEv) SetEvent(waveEv);
+      if (waveThr.joinable()) waveThr.join();
+      waveOutClose(waveOut);
+      waveOut = nullptr;
+    }
+    if (waveEv) {
+      CloseHandle(waveEv);
+      waveEv = nullptr;
+    }
+    job = SX_N + 3;
+    join();
+    radio.stop();
+  }
+#else
   static OSStatus cb(void *self, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32 n, AudioBufferList *io) {
     if (io->mNumberBuffers < 2) {
       for (UInt32 i = 0; i < io->mNumberBuffers; i++) memset(io->mBuffers[i].mData, 0, io->mBuffers[i].mDataByteSize);
@@ -43398,6 +43524,7 @@ struct Audio : Mixer {
     join();
     radio.stop();
   }
+#endif
   ~Audio() { stop(); }
 };
 static Audio snd;
@@ -69869,7 +69996,11 @@ static const KeySheet &keySheet(int g) {
                                  {"Z", "Replay"},
                                  {"C", "Camera"},
                                  {"B", "Music on / off"},
+#ifdef _WIN32
+                                 {"F11", "Full screen"}}},
+#else
                                  {"CMD F", "Full screen"}}},
+#endif
                         DIAL = {"GAME",
                                 {{"M", "City map"},
                                  {"TAB", "This list"},
@@ -69877,7 +70008,11 @@ static const KeySheet &keySheet(int g) {
                                  {"Z", "Replay"},
                                  {"C", "Camera"},
                                  {"B", "Next radio station"},
+#ifdef _WIN32
+                                 {"F11", "Full screen"}}};
+#else
                                  {"CMD F", "Full screen"}}};
+#endif
   static const KeySheet S[GU_N] = {
       {"ON FOOT",
        IC_WALK,
@@ -72440,13 +72575,39 @@ struct Saves {
     if (pen.joinable()) pen.join();
   }  // result: 1 written, 2 not
 
+#ifdef _WIN32
+  static std::wstring winToWide(const std::string &u8) {
+    if (u8.empty()) return L"";
+    const int n = MultiByteToWideChar(CP_UTF8, 0, u8.data(), (int)u8.size(), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, u8.data(), (int)u8.size(), &w[0], n);
+    return w;
+  }
+  static std::string winToUtf8(const std::wstring &w) {
+    if (w.empty()) return "";
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string u8((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &u8[0], n, nullptr, nullptr);
+    return u8;
+  }
+#endif
+
   static std::string folder() {
+#ifdef _WIN32
+    const wchar_t *a = _wgetenv(L"APPDATA");
+    wchar_t wbuf[MAX_PATH] = {};
+    if ((!a || !*a) && SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, wbuf))) a = wbuf;
+    return (a && *a) ? winToUtf8(std::wstring(a) + L"\\GRIDLOCK 02") : "";
+#else
     const char *h = getenv("HOME");
     if (!h || *h != '/') {
       const passwd *w = getpwuid(getuid());
       h = w ? w->pw_dir : nullptr;
     }
     return h && *h == '/' ? std::string(h) + "/Library/Application Support/GRIDLOCK 02" : "";
+#endif
   }
   static std::string text(SaveData d) {
     SaveOut o;
@@ -72480,6 +72641,20 @@ struct Saves {
   }
   static bool write(const std::string &dir, const char *name, const std::string &s) {
     if (dir.empty()) return false;
+#ifdef _WIN32
+    const std::wstring wdir = winToWide(dir);
+    if (wdir.empty()) return false;
+    size_t start = (wdir.size() >= 2 && wdir[1] == L':') ? 3 : 1;
+    for (size_t i = start; i <= wdir.size(); i++)
+      if (i == wdir.size() || wdir[i] == L'/' || wdir[i] == L'\\') _wmkdir(wdir.substr(0, i).c_str());
+    const std::wstring to = wdir + L"\\" + winToWide(name), tmp = to + L"." + std::to_wstring(_getpid());
+    FILE *f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = fwrite(s.data(), 1, s.size(), f) == s.size() && fflush(f) == 0 && _commit(_fileno(f)) == 0;
+    ok = (fclose(f) == 0) && ok && MoveFileExW(tmp.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+#else
     for (size_t i = 1; i <= dir.size(); i++)
       if (i == dir.size() || dir[i] == '/') mkdir(dir.substr(0, i).c_str(), 0755);
     const std::string to = dir + "/" + name, tmp = to + "." + std::to_string(getpid());
@@ -72497,6 +72672,7 @@ struct Saves {
     ok = !close(f) && ok && !rename(tmp.c_str(), to.c_str());
     if (!ok) unlink(tmp.c_str());
     return ok;
+#endif
   }
   // At the start: looks for a game to go on with and takes over its options. A file that is no save is put aside, and of one that does not come back word for
   // word (damaged, edited, from another version) there is a copy.
@@ -72504,6 +72680,30 @@ struct Saves {
     off = false;
     dir = d;
     held = SaveData();
+#ifdef _WIN32
+    const std::wstring wdir = winToWide(dir), f = wdir + L"\\save.txt", aside = wdir + L"\\save.bad.txt";
+    struct _stat st;
+    if (!wdir.empty() && !_wstat(f.c_str(), &st)) {
+      std::string s;
+      bool ok = (st.st_mode & _S_IFREG) != 0 && st.st_size < 1 << 18;
+      if (ok) {
+        if (FILE *q = _wfopen(f.c_str(), L"rb")) {
+          s.resize((size_t)st.st_size);
+          s.resize(fread(&s[0], 1, s.size(), q));
+          fclose(q);
+        } else
+          ok = false;
+      }
+      SaveData q;
+      const bool blank = ok && s.find_first_not_of(" \t\r\n") == std::string::npos;
+      if (!ok || (!blank && !parse(s, q)))
+        MoveFileExW(f.c_str(), aside.c_str(), MOVEFILE_REPLACE_EXISTING);
+      else if (!blank) {
+        held = q;
+        if (text(q) != s) write(dir, "save.bad.txt", s);
+      }
+    }
+#else
     const std::string f = dir + "/save.txt", aside = dir + "/save.bad.txt";
     struct stat st;
     if (!dir.empty() && !stat(f.c_str(), &st)) {
@@ -72526,6 +72726,7 @@ struct Saves {
         if (text(q) != s) write(dir, "save.bad.txt", s);
       }
     }
+#endif
     ours = !held.begun();
     on = lost = told = false;
     due = -1;
@@ -72841,7 +73042,11 @@ struct Front {
     if (!asked) return "";
     if (id == 7) return "The new game takes the place of the saved one.";
     if (id == 5 && !title)
+#ifdef _WIN32
+      return saves.lost          ? "The save file cannot be written on this PC."
+#else
       return saves.lost          ? "The save file cannot be written on this Mac."
+#endif
              : missions.cur >= 0 ? "The job you are on starts over next time."
                                  : "Next time you start at home, with all you have.";
     return "";
@@ -74087,6 +74292,701 @@ struct Pacer {
 };
 
 #ifndef GAME_TEST
+#ifdef _WIN32
+// ---- Win32 + WGL + Raw Input -----------------------------------------------
+static double now() {
+  static LARGE_INTEGER freq = {};
+  if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+  LARGE_INTEGER c;
+  QueryPerformanceCounter(&c);
+  return (double)c.QuadPart / (double)freq.QuadPart;
+}
+
+static int winScanToMac(uint16_t sc) {
+  switch (sc) {
+    case 0x11: return 13;   // W
+    case 0x148: return 126; // Up
+    case 0x1F: return 1;    // S
+    case 0x150: return 125; // Down
+    case 0x1E: return 0;    // A
+    case 0x14B: return 123; // Left
+    case 0x20: return 2;    // D
+    case 0x14D: return 124; // Right
+    case 0x39: return 49;   // Space
+    case 0x24: return 38;   // J
+    case 0x25: return 40;   // K
+    case 0x26: return 37;   // L
+    case 0x16: return 32;   // U
+    case 0x17: return 34;   // I
+    case 0x18: return 31;   // O
+    case 0x31: return 45;   // N
+    case 0x32: return 46;   // M
+    case 0x2C: return 6;    // Z
+    case 0x2E: return 8;    // C
+    case 0x13: return 15;   // R
+    case 0x30: return 11;   // B
+    case 0x19: return 35;   // P
+    case 0x01: return 53;   // Esc
+    case 0x0F: return 48;   // Tab
+    case 0x21: return 3;    // F
+    case 0x22: return 5;    // G
+    case 0x23: return 4;    // H
+    case 0x12: return 14;   // E
+    case 0x10: return 12;   // Q
+    case 0x2D: return 7;    // X
+    case 0x2F: return 9;    // V
+    case 0x14: return 17;   // T
+    case 0x02: return 18;   // 1
+    case 0x03: return 19;   // 2
+    case 0x04: return 20;   // 3
+    case 0x05: return 21;   // 4
+    case 0x06: return 23;   // 5
+    case 0x1C: return 36;   // Enter
+    case 0x11C: return 76;  // Numpad Enter
+    default: return -1;
+  }
+}
+
+struct Window {
+  HWND hwnd = nullptr;
+  HDC hdc = nullptr;
+  HGLRC hrc = nullptr;
+  HICON hiconBig = nullptr, hiconSmall = nullptr;
+  Held held;
+  Pacer pace;
+  WINDOWPLACEMENT wpPrev = {sizeof(WINDOWPLACEMENT)};
+  DWORD stylePrev = 0;
+  bool quit = false, ready = false, fresh = true, grabbed = false, busy = false, menus = true, isFull = false, isActive = true;
+  bool lShift = false, rShift = false, lCtrl = false, rCtrl = false;
+  int pw = 1, ph = 1;
+  float scale = 1;
+  double hidden = 0, touched = 0;
+
+  void grab(bool on) {
+    if (on == grabbed) return;
+    grabbed = on;
+    if (on) {
+      while (ShowCursor(FALSE) >= 0) {}
+      clipToWindow();
+      centerCursor();
+    } else {
+      ClipCursor(nullptr);
+      while (ShowCursor(TRUE) < 0) {}
+    }
+  }
+
+  void clipToWindow() const {
+    if (!hwnd) return;
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    POINT a{rc.left, rc.top}, b{rc.right, rc.bottom};
+    ClientToScreen(hwnd, &a);
+    ClientToScreen(hwnd, &b);
+    RECT sr{a.x, a.y, b.x, b.y};
+    ClipCursor(&sr);
+  }
+
+  void centerCursor() const {
+    if (!hwnd) return;
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    POINT c{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+    ClientToScreen(hwnd, &c);
+    SetCursorPos(c.x, c.y);
+  }
+
+  bool full() const { return isFull; }
+  bool seen() const { return hwnd && !IsIconic(hwnd) && IsWindowVisible(hwnd); }
+  bool inside(int x, int y, int edge) const {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    return x >= edge && y >= edge && x < rc.right - edge && y < rc.bottom - edge;
+  }
+  bool active() const { return isActive && hwnd && GetForegroundWindow() == hwnd; }
+
+  void toggleFull() {
+    if (!hwnd) return;
+    if (!isFull) {
+      stylePrev = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+      GetWindowPlacement(hwnd, &wpPrev);
+      MONITORINFO mi = {sizeof(mi)};
+      GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+      SetWindowLongPtrW(hwnd, GWL_STYLE, (stylePrev & ~(WS_OVERLAPPEDWINDOW)) | WS_POPUP | WS_VISIBLE);
+      SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                   SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+      isFull = true;
+    } else {
+      SetWindowLongPtrW(hwnd, GWL_STYLE, stylePrev ? stylePrev : (WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+      SetWindowPlacement(hwnd, &wpPrev);
+      SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+      isFull = false;
+    }
+    fresh = true;
+    if (grabbed) clipToWindow();
+  }
+
+  void away() {
+    lShift = rShift = lCtrl = rCtrl = false;
+    held.none(game.in);
+    front.press = false;
+    grab(false);
+    if (ready && game.mode == Game::PLAY) {
+      game.mode = Game::PAUSE;
+      front.openPause();
+    }
+  }
+
+  void leave() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    saves.quit();
+    grab(false);
+    if (hwnd) ShowWindow(hwnd, SW_HIDE);
+    snd.stop();
+    W.shut();
+    if (hrc) {
+      wglMakeCurrent(nullptr, nullptr);
+      wglDeleteContext(hrc);
+      hrc = nullptr;
+    }
+    if (hdc && hwnd) {
+      ReleaseDC(hwnd, hdc);
+      hdc = nullptr;
+    }
+    if (hiconBig) {
+      DestroyIcon(hiconBig);
+      hiconBig = nullptr;
+    }
+    if (hiconSmall) {
+      DestroyIcon(hiconSmall);
+      hiconSmall = nullptr;
+    }
+    timeEndPeriod(1);
+  }
+
+  static HICON makeIcon(int N) {
+    std::vector<uint8_t> px((size_t)N * N * 4, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef g = CGBitmapContextCreate(px.data(), N, N, 8, N * 4, cs, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!g) return nullptr;
+    Paint p{g, (float)N, (float)N};
+    const float sc = N / 512.f;
+    CGContextScaleCTM(g, sc, sc);
+    p.fill(0xfbb51c, 32, 32, 448, 448);
+    for (int i = 0; i < 18; i++)
+      for (int j = 0; j < 2; j++) p.fill((i + j) % 2 ? 0xf7f0de : 0x14131a, 50 + i * 23.f, 92 + j * 23.f, 23.5f, 23.5f);
+    p.text("GRID", F_IMPACT, 196, 256, 366, 0x14131a, 344);
+    p.text("LOCK", F_IMPACT, 196, 256, 218, 0x14131a, 344);
+    p.disc(0xe5361f, 386, 122, 84, 76);
+    p.text("'02", F_MARK, 134, 382, 124, 0xffffff, 136, 0, 0x14131a, 13, .12f);
+    CGContextRelease(g);
+
+    BITMAPV5HEADER bi = {};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = N;
+    bi.bV5Height = -N;
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+    void *bits = nullptr;
+    HDC sdc = GetDC(nullptr);
+    HBITMAP color = CreateDIBSection(sdc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, sdc);
+    if (!color || !bits) {
+      if (color) DeleteObject(color);
+      return nullptr;
+    }
+    uint8_t *dst = (uint8_t *)bits;
+    for (int i = 0; i < N * N; i++) {
+      dst[i * 4 + 0] = px[i * 4 + 2];
+      dst[i * 4 + 1] = px[i * 4 + 1];
+      dst[i * 4 + 2] = px[i * 4 + 0];
+      dst[i * 4 + 3] = px[i * 4 + 3];
+    }
+    HBITMAP mask = CreateBitmap(N, N, 1, 1, nullptr);
+    ICONINFO ii = {TRUE, 0, 0, mask, color};
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(color);
+    DeleteObject(mask);
+    return icon;
+  }
+
+  static void labels() {
+    static const uint16_t SC[26] = {
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+    };
+    HKL hkl = GetKeyboardLayout(0);
+    for (int i = 0; i < 26; i++) {
+      UINT vk = MapVirtualKeyExA(SC[i], MAPVK_VSC_TO_VK, hkl);
+      UINT ch = vk ? MapVirtualKeyExA(vk, MAPVK_VK_TO_CHAR, hkl) & 0x7FFFu : 0;
+      ink.label[i] = (ch > 32 && ch < 127) ? (char)toupper((int)ch) : (char)('A' + i);
+    }
+  }
+
+  static void enableDpi() {
+    typedef BOOL(WINAPI * SetCtxFn)(HANDLE);
+    if (HMODULE u = GetModuleHandleA("user32.dll")) {
+      if (auto fn = (SetCtxFn)GetProcAddress(u, "SetProcessDpiAwarenessContext")) {
+        if (fn((HANDLE)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */)) return;
+      }
+    }
+    SetProcessDPIAware();
+  }
+
+  bool initWglExtensions(HINSTANCE hInst) {
+    WNDCLASSW dwc = {};
+    dwc.lpfnWndProc = DefWindowProcW;
+    dwc.hInstance = hInst;
+    dwc.lpszClassName = L"GridlockDummyGL";
+    RegisterClassW(&dwc);
+    HWND dw = CreateWindowExW(0, dwc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr, hInst, nullptr);
+    if (!dw) return false;
+    HDC ddc = GetDC(dw);
+    PIXELFORMATDESCRIPTOR pfd = {};
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cDepthBits = 24;
+    pfd.iLayerType = PFD_MAIN_PLANE;
+    int pf = ChoosePixelFormat(ddc, &pfd);
+    SetPixelFormat(ddc, pf, &pfd);
+    HGLRC drc = wglCreateContext(ddc);
+    wglMakeCurrent(ddc, drc);
+    p_wglChoosePixelFormatARB = (PFNWGLCHOOSEPIXELFORMATARBPROC)wglGetProcAddress("wglChoosePixelFormatARB");
+    p_wglCreateContextAttribsARB = (PFNWGLCREATECONTEXTATTRIBSARBPROC)wglGetProcAddress("wglCreateContextAttribsARB");
+    p_wglSwapIntervalEXT = (PFNWGLSWAPINTERVALEXTPROC)wglGetProcAddress("wglSwapIntervalEXT");
+    wglMakeCurrent(nullptr, nullptr);
+    wglDeleteContext(drc);
+    ReleaseDC(dw, ddc);
+    DestroyWindow(dw);
+    UnregisterClassW(dwc.lpszClassName, hInst);
+    return p_wglChoosePixelFormatARB && p_wglCreateContextAttribsARB;
+  }
+
+  void open() {
+    enableDpi();
+    timeBeginPeriod(1);
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    if (!initWglExtensions(hInst)) {
+      MessageBoxA(nullptr, "OpenGL 4.1 WGL extensions are not available on this PC.", "Gridlock '02", MB_ICONERROR);
+      exit(1);
+    }
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = wndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.lpszClassName = L"Gridlock02Window";
+    RegisterClassExW(&wc);
+
+    MONITORINFO mi = {sizeof(mi)};
+    mi.rcWork = {0, 0, 1280, 800};
+    GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
+    double sw = (double)(mi.rcWork.right - mi.rcWork.left);
+    double sh = (double)(mi.rcWork.bottom - mi.rcWork.top);
+    double w = std::min(1440.0, sw * .92), h = std::min(w * .5625, sh * .9);
+    w = h / .5625;
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    RECT wr = {0, 0, (LONG)w, (LONG)h};
+    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    int wx = mi.rcWork.left + ((int)sw - ww) / 2;
+    int wy = mi.rcWork.top + ((int)sh - wh) / 2;
+
+    hwnd = CreateWindowExW(0, wc.lpszClassName, L"Gridlock '02", style, wx, wy, ww, wh, nullptr, nullptr, hInst, this);
+    if (!hwnd) {
+      MessageBoxA(nullptr, "Could not create the game window.", "Gridlock '02", MB_ICONERROR);
+      exit(1);
+    }
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+
+    hdc = GetDC(hwnd);
+    const int pAttr[] = {
+        WGL_DRAW_TO_WINDOW_ARB, GL_TRUE,
+        WGL_SUPPORT_OPENGL_ARB, GL_TRUE,
+        WGL_DOUBLE_BUFFER_ARB,  GL_TRUE,
+        WGL_ACCELERATION_ARB,   WGL_FULL_ACCELERATION_ARB,
+        WGL_PIXEL_TYPE_ARB,     WGL_TYPE_RGBA_ARB,
+        WGL_COLOR_BITS_ARB,     24,
+        WGL_DEPTH_BITS_ARB,     24,
+        0,
+    };
+    int pf = 0;
+    UINT numPf = 0;
+    if (!p_wglChoosePixelFormatARB(hdc, pAttr, nullptr, 1, &pf, &numPf) || numPf == 0) {
+      MessageBoxA(nullptr, "No suitable OpenGL pixel format found on this PC.", "Gridlock '02", MB_ICONERROR);
+      exit(1);
+    }
+    PIXELFORMATDESCRIPTOR pfd = {};
+    DescribePixelFormat(hdc, pf, sizeof(pfd), &pfd);
+    SetPixelFormat(hdc, pf, &pfd);
+
+    const int cAttr[] = {
+        WGL_CONTEXT_MAJOR_VERSION_ARB, 4,
+        WGL_CONTEXT_MINOR_VERSION_ARB, 1,
+        WGL_CONTEXT_PROFILE_MASK_ARB,  WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+        0,
+    };
+    hrc = p_wglCreateContextAttribsARB(hdc, nullptr, cAttr);
+    if (!hrc) {
+      MessageBoxA(nullptr, "OpenGL 4.1 Core Profile is not available on this PC.", "Gridlock '02", MB_ICONERROR);
+      exit(1);
+    }
+    wglMakeCurrent(hdc, hrc);
+    if (!win_gl_load()) {
+      MessageBoxA(nullptr, "Failed to load required OpenGL 4.1 functions.", "Gridlock '02", MB_ICONERROR);
+      exit(1);
+    }
+    if (p_wglSwapIntervalEXT) p_wglSwapIntervalEXT(1);
+
+    // Register Raw Input for smooth relative mouse look
+    RAWINPUTDEVICE rid = {};
+    rid.usUsagePage = 0x01;
+    rid.usUsage = 0x02;
+    rid.hwndTarget = hwnd;
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+
+    hiconBig = makeIcon(64);
+    hiconSmall = makeIcon(32);
+    if (hiconBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hiconBig);
+    if (hiconSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hiconSmall);
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    labels();
+  }
+
+  void pump() {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      if (msg.message == WM_QUIT) {
+        quit = true;
+        break;
+      }
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  }
+
+  LRESULT handleMsg(UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+      case WM_CLOSE:
+        quit = true;
+        return 0;
+      case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+      case WM_SIZE:
+        fresh = true;
+        if (grabbed) clipToWindow();
+        return 0;
+      case WM_MOVE:
+      case WM_DISPLAYCHANGE:
+      case WM_DPICHANGED:
+        fresh = true;
+        if (grabbed) clipToWindow();
+        return 0;
+      case WM_GETMINMAXINFO: {
+        auto *mmi = (MINMAXINFO *)lParam;
+        RECT r = {0, 0, 640, 360};
+        DWORD st = hwnd ? (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE) : WS_OVERLAPPEDWINDOW;
+        AdjustWindowRectEx(&r, st, FALSE, 0);
+        mmi->ptMinTrackSize.x = r.right - r.left;
+        mmi->ptMinTrackSize.y = r.bottom - r.top;
+        return 0;
+      }
+      case WM_ACTIVATEAPP:
+        isActive = wParam != 0;
+        if (!isActive) away();
+        return 0;
+      case WM_KILLFOCUS:
+        away();
+        return 0;
+      case WM_INPUTLANGCHANGE:
+        labels();
+        return 0;
+      case WM_ENTERSIZEMOVE:
+        SetTimer(hwnd, 1, 16, nullptr);
+        return 0;
+      case WM_EXITSIZEMOVE:
+        KillTimer(hwnd, 1);
+        fresh = true;
+        return 0;
+      case WM_TIMER:
+        if (wParam == 1 && ready) picture();
+        return 0;
+      case WM_INPUT: {
+        if (grabbed && ready) {
+          UINT sz = 0;
+          GetRawInputData((HRAWINPUT)lParam, RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
+          if (sz > 0 && sz <= 256) {
+            BYTE buf[256];
+            if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
+              RAWINPUT *ri = (RAWINPUT *)buf;
+              if (ri->header.dwType == RIM_TYPEMOUSE && (ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                game.in.mx += (float)ri->data.mouse.lLastX;
+                game.in.my += (float)ri->data.mouse.lLastY;
+              }
+            }
+          }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+      }
+      case WM_KEYDOWN:
+      case WM_SYSKEYDOWN: {
+        touched = now();
+        bool repeat = (lParam & (1L << 30)) != 0;
+        bool alt = (lParam & (1L << 29)) != 0;
+        if (wParam == VK_F11 && !repeat) {
+          toggleFull();
+          return 0;
+        }
+        if (wParam == VK_RETURN && alt && !repeat) {
+          toggleFull();
+          return 0;
+        }
+        if (wParam == VK_F4 && alt) {
+          quit = true;
+          return 0;
+        }
+        if (!ready) return 0;
+        uint16_t sc = (uint16_t)((lParam >> 16) & 0xFF);
+        if (lParam & (1L << 24)) sc |= 0x100;
+        if (wParam == VK_SHIFT) {
+          if (sc == 0x36) rShift = true;
+          else lShift = true;
+          held.set(SRC_SHIFT, lShift || rShift, game.in);
+          return 0;
+        }
+        if (wParam == VK_CONTROL) {
+          if (sc == 0x11D) rCtrl = true;
+          else lCtrl = true;
+          held.set(SRC_CTRL, lCtrl || rCtrl, game.in);
+          return 0;
+        }
+        int mc = winScanToMac(sc);
+        if (!repeat && mc >= 0 && mc < SRC_SHIFT) held.set(mc, true, game.in);
+        return 0;
+      }
+      case WM_KEYUP:
+      case WM_SYSKEYUP: {
+        touched = now();
+        if (!ready) return 0;
+        uint16_t sc = (uint16_t)((lParam >> 16) & 0xFF);
+        if (lParam & (1L << 24)) sc |= 0x100;
+        if (wParam == VK_SHIFT) {
+          if (sc == 0x36) rShift = false;
+          else lShift = false;
+          held.set(SRC_SHIFT, lShift || rShift, game.in);
+          return 0;
+        }
+        if (wParam == VK_CONTROL) {
+          if (sc == 0x11D) rCtrl = false;
+          else lCtrl = false;
+          held.set(SRC_CTRL, lCtrl || rCtrl, game.in);
+          return 0;
+        }
+        int mc = winScanToMac(sc);
+        if (mc >= 0 && mc < SRC_SHIFT) held.set(mc, false, game.in);
+        return 0;
+      }
+      case WM_MOUSEMOVE: {
+        touched = now();
+        if (!ready) return 0;
+        if (game.mode == Game::TITLE || game.mode == Game::PAUSE) {
+          RECT rc;
+          GetClientRect(hwnd, &rc);
+          int x = (short)LOWORD(lParam), y = (short)HIWORD(lParam);
+          float w = (float)std::max(1L, rc.right - rc.left);
+          float h = (float)std::max(1L, rc.bottom - rc.top);
+          front.point(x / w, y / h);
+        }
+        return 0;
+      }
+      case WM_MOUSEWHEEL: {
+        touched = now();
+        if (ready && (game.mode == Game::TITLE || game.mode == Game::PAUSE)) {
+          front.wheel += (float)GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f;
+        }
+        return 0;
+      }
+      case WM_LBUTTONDOWN: {
+        touched = now();
+        if (!ready) return 0;
+        int x = (short)LOWORD(lParam), y = (short)HIWORD(lParam);
+        if (game.mode == Game::TITLE || game.mode == Game::PAUSE) {
+          front.press = inside(x, y, 0);
+        } else if (!grabbed) {
+          if (game.mode == Game::PLAY && inside(x, y, full() ? 0 : 6)) grab(true);
+        } else {
+          held.set(SRC_LEFT, true, game.in);
+        }
+        return 0;
+      }
+      case WM_LBUTTONUP: {
+        touched = now();
+        if (!ready) return 0;
+        held.set(SRC_LEFT, false, game.in);
+        if (game.mode == Game::TITLE || game.mode == Game::PAUSE) {
+          front.click = front.press;
+          front.press = false;
+        }
+        return 0;
+      }
+      case WM_RBUTTONDOWN: {
+        touched = now();
+        if (ready && grabbed) held.set(SRC_RIGHT, true, game.in);
+        return 0;
+      }
+      case WM_RBUTTONUP: {
+        touched = now();
+        if (ready) held.set(SRC_RIGHT, false, game.in);
+        return 0;
+      }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+  }
+
+  static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCCREATE) {
+      auto *cs = (CREATESTRUCTW *)l;
+      auto *self = (Window *)cs->lpCreateParams;
+      self->hwnd = h;
+      SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)self);
+    }
+    auto *self = (Window *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    return self ? self->handleMsg(m, w, l) : DefWindowProcW(h, m, w, l);
+  }
+
+  void place() {
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    const int w = std::max(1, (int)(rc.right - rc.left)), h = std::max(1, (int)(rc.bottom - rc.top));
+    if (!fresh && w == pw && h == ph) return;
+    fresh = false;
+    pw = w;
+    ph = h;
+    scale = std::min(1.f, 1700.f / pw);
+    double hz = 60.0;
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+      DEVMODEW dm = {};
+      dm.dmSize = sizeof(dm);
+      if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24) {
+        hz = (double)dm.dmDisplayFrequency;
+      }
+    }
+    pace.screen(hz);
+    R.budget = (float)std::min(13.5, 1000 / pace.hz * (pace.hz > 90 ? 1.62 : .82));
+  }
+
+  void show() {
+    double t = now();
+    const double due = t + pace.wait(t);
+    if (due > t) {
+      glFlush();
+      double rem = due - now();
+      if (rem > 0.002) Sleep((DWORD)((rem - 0.001) * 1000.0));
+      while (now() < due) YieldProcessor();
+      t = now();
+    }
+    SwapBuffers(hdc);
+    pace.shown(t, now());
+  }
+
+  void picture() {
+    if (busy) return;
+    busy = true;
+    const double t0 = now();
+    const float dt = pace.step(t0);
+    place();
+    game.frame(dt, 0, pw, ph, scale * R.scale);
+    pace.cost(std::max((float)(now() - t0) * 1000, R.gpuMs));
+    show();
+    busy = false;
+  }
+
+  void loading(float k) {
+    pump();
+    place();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    front.loading(k, 0, pw, ph);
+    SwapBuffers(hdc);
+    if (quit) {
+      leave();
+      exit(0);
+    }
+  }
+
+  void run() {
+    open();
+    saves.open(Saves::folder());
+    game.init([this](float k) { loading(k); });
+    game.warm(0, pw, ph, scale, [this](float k) { loading(.95f + .05f * k); });
+    game.in = Input();
+    held.none(game.in);
+    ready = true;
+    picture();
+    snd.start();
+    while (!quit && !front.quit) {
+      pump();
+      const bool m0 = menus;
+      menus = game.mode == Game::TITLE || game.mode == Game::PAUSE;
+      if (menus) {
+        grab(false);
+      } else if (m0) {
+        front.press = false;
+        if (active()) {
+          POINT p;
+          GetCursorPos(&p);
+          ScreenToClient(hwnd, &p);
+          if (inside(p.x, p.y, 0)) grab(true);
+        }
+      }
+      if (menus != m0) labels();
+      const bool here = active(), see = seen();
+      ears.away = !here || (hidden > 0 && now() - hidden > 1);
+      if (!here) away();
+      R.dozing = !see || !here || (game.mode == Game::PAUSE && now() - touched > 15);
+      if (see) {
+        hidden = 0;
+        if (R.dozing) Sleep(40);
+        picture();
+      } else {
+        const double t = now();
+        if (hidden == 0) hidden = t;
+        if (t - hidden > 1) away();
+        Sleep(50);
+        static int n = 0;
+        if (++n % 10 == 0) picture();
+      }
+    }
+    leave();
+  }
+};
+static Window window;
+
+int main() {
+  window.run();
+  return 0;
+}
+#else
 // ---- Cocoa, spoken through the Objective-C runtime --------------------------
 template <class Ret, class... A>
 static Ret msg(id o, const char *s, A... a) {
@@ -74534,4 +75434,5 @@ int main() {
   msg<void>(pool, "drain");
   return 0;
 }
+#endif
 #endif
