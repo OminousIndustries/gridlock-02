@@ -72575,12 +72575,31 @@ struct Saves {
     if (pen.joinable()) pen.join();
   }  // result: 1 written, 2 not
 
+#ifdef _WIN32
+  static std::wstring winToWide(const std::string &u8) {
+    if (u8.empty()) return L"";
+    const int n = MultiByteToWideChar(CP_UTF8, 0, u8.data(), (int)u8.size(), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, u8.data(), (int)u8.size(), &w[0], n);
+    return w;
+  }
+  static std::string winToUtf8(const std::wstring &w) {
+    if (w.empty()) return "";
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string u8((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &u8[0], n, nullptr, nullptr);
+    return u8;
+  }
+#endif
+
   static std::string folder() {
 #ifdef _WIN32
-    const char *a = getenv("APPDATA");
-    char buf[MAX_PATH] = {};
-    if ((!a || !*a) && SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_APPDATA, nullptr, 0, buf))) a = buf;
-    return (a && *a) ? std::string(a) + "\\GRIDLOCK 02" : "";
+    const wchar_t *a = _wgetenv(L"APPDATA");
+    wchar_t wbuf[MAX_PATH] = {};
+    if ((!a || !*a) && SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, wbuf))) a = wbuf;
+    return (a && *a) ? winToUtf8(std::wstring(a) + L"\\GRIDLOCK 02") : "";
 #else
     const char *h = getenv("HOME");
     if (!h || *h != '/') {
@@ -72623,15 +72642,17 @@ struct Saves {
   static bool write(const std::string &dir, const char *name, const std::string &s) {
     if (dir.empty()) return false;
 #ifdef _WIN32
-    size_t start = (dir.size() >= 2 && dir[1] == ':') ? 3 : 1;
-    for (size_t i = start; i <= dir.size(); i++)
-      if (i == dir.size() || dir[i] == '/' || dir[i] == '\\') _mkdir(dir.substr(0, i).c_str());
-    const std::string to = dir + "\\" + name, tmp = to + "." + std::to_string(_getpid());
-    FILE *f = fopen(tmp.c_str(), "wb");
+    const std::wstring wdir = winToWide(dir);
+    if (wdir.empty()) return false;
+    size_t start = (wdir.size() >= 2 && wdir[1] == L':') ? 3 : 1;
+    for (size_t i = start; i <= wdir.size(); i++)
+      if (i == wdir.size() || wdir[i] == L'/' || wdir[i] == L'\\') _wmkdir(wdir.substr(0, i).c_str());
+    const std::wstring to = wdir + L"\\" + winToWide(name), tmp = to + L"." + std::to_wstring(_getpid());
+    FILE *f = _wfopen(tmp.c_str(), L"wb");
     if (!f) return false;
     bool ok = fwrite(s.data(), 1, s.size(), f) == s.size() && fflush(f) == 0 && _commit(_fileno(f)) == 0;
-    ok = (fclose(f) == 0) && ok && MoveFileExA(tmp.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-    if (!ok) DeleteFileA(tmp.c_str());
+    ok = (fclose(f) == 0) && ok && MoveFileExW(tmp.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) DeleteFileW(tmp.c_str());
     return ok;
 #else
     for (size_t i = 1; i <= dir.size(); i++)
@@ -72660,13 +72681,13 @@ struct Saves {
     dir = d;
     held = SaveData();
 #ifdef _WIN32
-    const std::string f = dir + "\\save.txt", aside = dir + "\\save.bad.txt";
+    const std::wstring wdir = winToWide(dir), f = wdir + L"\\save.txt", aside = wdir + L"\\save.bad.txt";
     struct _stat st;
-    if (!dir.empty() && !_stat(f.c_str(), &st)) {
+    if (!wdir.empty() && !_wstat(f.c_str(), &st)) {
       std::string s;
       bool ok = (st.st_mode & _S_IFREG) != 0 && st.st_size < 1 << 18;
       if (ok) {
-        if (FILE *q = fopen(f.c_str(), "rb")) {
+        if (FILE *q = _wfopen(f.c_str(), L"rb")) {
           s.resize((size_t)st.st_size);
           s.resize(fread(&s[0], 1, s.size(), q));
           fclose(q);
@@ -72676,7 +72697,7 @@ struct Saves {
       SaveData q;
       const bool blank = ok && s.find_first_not_of(" \t\r\n") == std::string::npos;
       if (!ok || (!blank && !parse(s, q)))
-        MoveFileExA(f.c_str(), aside.c_str(), MOVEFILE_REPLACE_EXISTING);
+        MoveFileExW(f.c_str(), aside.c_str(), MOVEFILE_REPLACE_EXISTING);
       else if (!blank) {
         held = q;
         if (text(q) != s) write(dir, "save.bad.txt", s);
@@ -74336,6 +74357,7 @@ struct Window {
   WINDOWPLACEMENT wpPrev = {sizeof(WINDOWPLACEMENT)};
   DWORD stylePrev = 0;
   bool quit = false, ready = false, fresh = true, grabbed = false, busy = false, menus = true, isFull = false, isActive = true;
+  bool lShift = false, rShift = false, lCtrl = false, rCtrl = false;
   int pw = 1, ph = 1;
   float scale = 1;
   double hidden = 0, touched = 0;
@@ -74404,6 +74426,7 @@ struct Window {
   }
 
   void away() {
+    lShift = rShift = lCtrl = rCtrl = false;
     held.none(game.in);
     front.press = false;
     grab(false);
@@ -74742,16 +74765,20 @@ struct Window {
           return 0;
         }
         if (!ready) return 0;
+        uint16_t sc = (uint16_t)((lParam >> 16) & 0xFF);
+        if (lParam & (1L << 24)) sc |= 0x100;
         if (wParam == VK_SHIFT) {
-          held.set(SRC_SHIFT, true, game.in);
+          if (sc == 0x36) rShift = true;
+          else lShift = true;
+          held.set(SRC_SHIFT, lShift || rShift, game.in);
           return 0;
         }
         if (wParam == VK_CONTROL) {
-          held.set(SRC_CTRL, true, game.in);
+          if (sc == 0x11D) rCtrl = true;
+          else lCtrl = true;
+          held.set(SRC_CTRL, lCtrl || rCtrl, game.in);
           return 0;
         }
-        uint16_t sc = (uint16_t)((lParam >> 16) & 0xFF);
-        if (lParam & (1L << 24)) sc |= 0x100;
         int mc = winScanToMac(sc);
         if (!repeat && mc >= 0 && mc < SRC_SHIFT) held.set(mc, true, game.in);
         return 0;
@@ -74760,16 +74787,20 @@ struct Window {
       case WM_SYSKEYUP: {
         touched = now();
         if (!ready) return 0;
+        uint16_t sc = (uint16_t)((lParam >> 16) & 0xFF);
+        if (lParam & (1L << 24)) sc |= 0x100;
         if (wParam == VK_SHIFT) {
-          held.set(SRC_SHIFT, false, game.in);
+          if (sc == 0x36) rShift = false;
+          else lShift = false;
+          held.set(SRC_SHIFT, lShift || rShift, game.in);
           return 0;
         }
         if (wParam == VK_CONTROL) {
-          held.set(SRC_CTRL, false, game.in);
+          if (sc == 0x11D) rCtrl = false;
+          else lCtrl = false;
+          held.set(SRC_CTRL, lCtrl || rCtrl, game.in);
           return 0;
         }
-        uint16_t sc = (uint16_t)((lParam >> 16) & 0xFF);
-        if (lParam & (1L << 24)) sc |= 0x100;
         int mc = winScanToMac(sc);
         if (mc >= 0 && mc < SRC_SHIFT) held.set(mc, false, game.in);
         return 0;

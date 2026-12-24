@@ -43,6 +43,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -516,6 +518,15 @@ struct WinCGContext {
 };
 typedef WinCGContext *CGContextRef;
 
+static inline void win_cg_fatal(const char *what, HRESULT hr) {
+  char msg[256];
+  std::snprintf(msg, sizeof(msg), "Direct2D/WIC initialization failed: %s (HRESULT 0x%08lx)", what, (unsigned long)hr);
+  std::fprintf(stderr, "%s\n", msg);
+  std::fflush(stderr);
+  MessageBoxA(nullptr, msg, "GRIDLOCK '02 - Graphics Error", MB_OK | MB_ICONERROR);
+  std::exit(1);
+}
+
 static inline CGContextRef CGBitmapContextCreate(void *data, size_t width, size_t height, size_t, size_t bytesPerRow, CGColorSpaceRef cs, uint32_t) {
   auto &G = WinCGGlobal::get();
   auto *c = new WinCGContext();
@@ -526,18 +537,18 @@ static inline CGContextRef CGBitmapContextCreate(void *data, size_t width, size_
   c->isGray = cs && cs->gray;
 
   std::lock_guard<std::mutex> lk(G.mtx);
-  if (!G.wic || !G.d2d) return c;
-  if (FAILED(G.wic->CreateBitmap((UINT)width, (UINT)height, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand, &c->wicBmp)) || !c->wicBmp) {
-    return c;
-  }
+  if (!G.wic || !G.d2d) win_cg_fatal(!G.wic ? "IWICImagingFactory unavailable" : "ID2D1Factory unavailable", E_FAIL);
+  HRESULT hr = G.wic->CreateBitmap((UINT)width, (UINT)height, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand, &c->wicBmp);
+  if (FAILED(hr) || !c->wicBmp) win_cg_fatal("IWICImagingFactory::CreateBitmap", FAILED(hr) ? hr : E_FAIL);
   D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
       D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f);
-  if (FAILED(G.d2d->CreateWicBitmapRenderTarget(c->wicBmp, props, &c->rt)) || !c->rt) {
-    return c;
-  }
+  hr = G.d2d->CreateWicBitmapRenderTarget(c->wicBmp, props, &c->rt);
+  if (FAILED(hr) || !c->rt) win_cg_fatal("ID2D1Factory::CreateWicBitmapRenderTarget", FAILED(hr) ? hr : E_FAIL);
   c->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-  c->rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &c->fillBrush);
-  c->rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &c->strokeBrush);
+  hr = c->rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &c->fillBrush);
+  if (FAILED(hr) || !c->fillBrush) win_cg_fatal("CreateSolidColorBrush (fill)", FAILED(hr) ? hr : E_FAIL);
+  hr = c->rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &c->strokeBrush);
+  if (FAILED(hr) || !c->strokeBrush) win_cg_fatal("CreateSolidColorBrush (stroke)", FAILED(hr) ? hr : E_FAIL);
   c->rt->BeginDraw();
   c->rt->Clear(c->isGray ? D2D1::ColorF(0, 0, 0, 1) : D2D1::ColorF(0, 0, 0, 0));
   return c;
