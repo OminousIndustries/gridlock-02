@@ -84506,7 +84506,9 @@ struct Window {
                                    {0,1,2,3,5,4,38,40,37,41,39}, {6,7,8,9,11,45,46,43,47,44}};
     for (int i = 0; i < 26; i++) ink.label[i] = (char)('A' + i);
     std::fill_n(physical, 256, -1);
-    XkbDescPtr kb = XkbGetKeyboard(dpy, XkbAllComponentsMask, XkbUseCoreKbd);
+    // Not XkbGetKeyboard(): Xwayland, the X server of every Wayland desktop, has no answer to that, and the keys went by their letters there.
+    XkbDescPtr kb = XkbGetMap(dpy, 0, XkbUseCoreKbd);
+    if (kb) XkbGetNames(dpy, XkbKeyNamesMask, kb);
     XkbStateRec state{};
     int group = kb && XkbGetState(dpy, XkbUseCoreKbd, &state) == Success ? state.group : 0;
     int first, last;
